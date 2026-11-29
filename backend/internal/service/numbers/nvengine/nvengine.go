@@ -82,7 +82,7 @@ func cloneHistMap(src map[string]map[string]int) map[string]map[string]int {
 
 func (e *ValuationEngine) getCachedHistograms(ctx context.Context) map[string]map[string]int {
 	if e.repo == nil {
-		return nil
+		return cloneHistMap(TrainedCorpus136566Histograms)
 	}
 
 	e.histMu.RLock()
@@ -101,10 +101,19 @@ func (e *ValuationEngine) getCachedHistograms(ctx context.Context) map[string]ma
 
 	hist, err := e.repo.GetFeatureHistograms(ctx)
 	if err == nil && len(hist) > 0 {
-		e.histCache = hist
-		e.histCachedAt = time.Now()
-		return cloneHistMap(hist)
+		totalRows := 0
+		for _, cnt := range hist["max_run"] {
+			totalRows += cnt
+		}
+		if totalRows >= 50000 {
+			e.histCache = hist
+			e.histCachedAt = time.Now()
+			return cloneHistMap(hist)
+		}
 	}
+	// Fallback to exact pre-trained 136,566-corpus histograms when DB table is partially populated
+	e.histCache = cloneHistMap(TrainedCorpus136566Histograms)
+	e.histCachedAt = time.Now()
 	return cloneHistMap(e.histCache)
 }
 
@@ -449,16 +458,20 @@ func (e *ValuationEngine) computeValuation(ctx context.Context, normNumber strin
 				betaPrimaryPattern += 0.12 // e.g. +888 7712 7734 (twin pair of 77s)
 			}
 		} else if fv.BlockSynergyPattern == "CLEAN_RIGHT_BLOCK" || fv.TailClass == "PAIR_ABBA" || fv.TailClass == "PAIR_ABAB" || fv.TailClass == "PAIR_AABB" || fv.TailClass == "MONOTONIC_4" {
-			// Clean memorable 4-digit right block (e.g. ending in 2929, 7227, 7788, 1234, 7000)
-			betaPrimaryPattern = 0.52
+			// Human Recency Psychology: A clean memorable 4-digit ending (+888 0379 2424, +888 XXXX 7788, +888 XXXX 1234)
+			// commands >2.2x the collector premium of a clean opening followed by 4 random chaotic digits!
+			betaPrimaryPattern = 0.65
+			if fv.DistinctDigits <= 4 {
+				betaPrimaryPattern += 0.12
+			}
+		} else if fv.BlockSynergyPattern == "CLEAN_LEFT_BLOCK" {
+			// Clean 4-digit left block followed by random noisy ending (+888 0303 6941): modest lift over floor
+			betaPrimaryPattern = 0.22
 			if fv.DistinctDigits <= 4 {
 				betaPrimaryPattern += 0.10
 			}
-		} else if fv.BlockSynergyPattern == "CLEAN_LEFT_BLOCK" {
-			// Clean memorable 4-digit left block (e.g. starting with 8008, 1212, 7788, 1234, 0007)
-			betaPrimaryPattern = 0.44
-			if fv.DistinctDigits <= 4 {
-				betaPrimaryPattern += 0.08
+			if fv.LeftBlockClass == "TRIPLE_ZERO_PAD" || fv.LeftBlockClass == "TRIPLE" {
+				betaPrimaryPattern += 0.14
 			}
 		} else if fv.TailClass == "ROUND_HUNDRED" && fv.DistinctDigits <= 5 {
 			// Clean double-zero ending (e.g. +888 4512 8500)
@@ -472,7 +485,10 @@ func (e *ValuationEngine) computeValuation(ctx context.Context, normNumber strin
 	if netLucky > 0 {
 		betaCultural = math.Min(0.10, netLucky*0.01)
 	} else if netLucky < 0 {
-		betaCultural = math.Max(-0.08, netLucky*0.015)
+		// Do not penalize intentional symmetric right-block patterns (e.g. 2424, 4554, 1234) for containing '4'
+		if fv.TailClass != "PAIR_ABAB" && fv.TailClass != "PAIR_ABBA" && fv.TailClass != "PAIR_AABB" && fv.TailClass != "MONOTONIC_4" {
+			betaCultural = math.Max(-0.08, netLucky*0.015)
+		}
 	}
 
 	// DialPad physical ergonomics (Vertical columns, Diagonals, Rows, Fitts's Law & ITU-T Q.23 DTMF Harmonics)
@@ -491,10 +507,11 @@ func (e *ValuationEngine) computeValuation(ctx context.Context, normNumber strin
 	if fv.DialPad.DTMFConsonanceScore >= 82.0 && fv.DialPad.FittsErgonomicScore >= 75.0 && betaDialPad < 0.24 {
 		betaDialPad += 0.04
 	}
-	// Guard: Accidental 3-digit keypad substrings buried inside high-entropy random 8-digit numbers
-	// (e.g. +888 0139 7412 or +888 0349 5126) do not command VIP keypad premiums in real market trading.
-	if betaPrimaryPattern == 0 && fv.DistinctDigits >= 5 {
-		betaDialPad = math.Min(0.04, betaDialPad*0.15)
+	// Guard: Accidental 3-digit keypad substrings buried inside numbers with a random 4-digit half
+	// (e.g. +888 0139 7412 or +888 0303 6941 where 3-6-9 is accidental noise) must NOT command VIP keypad premiums!
+	hasRandomHalf := !fv.IsGenesis4Digit && (fv.LeftBlockClass == "RANDOM" || fv.RightBlockClass == "RANDOM")
+	if fv.DistinctDigits >= 5 && (betaPrimaryPattern == 0 || (hasRandomHalf && !fv.HasMonotonicAsc && !fv.HasMonotonicDesc && fv.RepeatedBlock == "STANDARD")) {
+		betaDialPad = math.Min(0.03, betaDialPad*0.12)
 	}
 
 	betaEntropy := 0.0
@@ -633,11 +650,16 @@ func (e *ValuationEngine) computeValuation(ctx context.Context, normNumber strin
 		}
 	}
 
-	// 6. Query Real Historical Sales for this exact number (Historical Realized Truth)
+	// 6. Query Real Historical Sales & Live Fragment Orderbook Snapshot for this exact number
 	var history ValuationHistory
 	latestExactSaleTON := 0.0
 	highestExactSaleTON := 0.0
 	var latestSaleDate time.Time
+
+	var liveNumSnap *LiveFragmentNumberSnapshot
+	if e.db != nil || e.cache != nil || e.cryptoPriceSvc != nil {
+		liveNumSnap = GetGlobalFragmentNumberOracle().FetchLiveNumberSnapshot(ctx, normNumber)
+	}
 
 	if e.repo != nil {
 		pastSales, err := e.repo.GetHistoricalSalesForNumber(ctx, normNumber)
@@ -663,16 +685,40 @@ func (e *ValuationEngine) computeValuation(ctx context.Context, normNumber strin
 			}
 			history.HighestPastSaleTON = highestExactSaleTON
 			history.Transactions = txs
-		} else {
-			history.IsSold = false
-			history.HighestPastSaleTON = 0
-			history.Transactions = []HistoricalSaleEvent{}
 		}
+	}
+
+	// Enrich history from live Fragment Ownership History if DB had no records for this number
+	if len(history.Transactions) == 0 && liveNumSnap != nil && len(liveNumSnap.Sales) > 0 {
+		history.IsSold = true
+		txs := make([]HistoricalSaleEvent, 0, len(liveNumSnap.Sales))
+		for i, ls := range liveNumSnap.Sales {
+			if ls.PriceTON > highestExactSaleTON {
+				highestExactSaleTON = ls.PriceTON
+			}
+			if i == 0 || ls.SaleDate.After(latestSaleDate) {
+				latestExactSaleTON = ls.PriceTON
+				latestSaleDate = ls.SaleDate
+			}
+			txs = append(txs, HistoricalSaleEvent{
+				PriceTON: ls.PriceTON,
+				PriceUSD: ls.PriceTON * tonUsdRate,
+				SaleDate: ls.SaleDate,
+				Source:   "Fragment",
+			})
+		}
+		history.HighestPastSaleTON = highestExactSaleTON
+		history.Transactions = txs
+	}
+
+	// Enrich structural mask comparables from trained 2026 Fragment benchmark corpus when DB comps are sparse
+	if len(comps) == 0 {
+		comps = LookupStructuralMaskBenchmarks(normNumber, fv, minFloor, tonUsdRate)
 	}
 
 	rawEstimateTON := math.Exp(finalLogP) * colorInfo.Multiplier
 
-	// Realized on-chain sale anchoring with empirical time-decay and down-market responsiveness (AC-P1-002)
+	// Realized on-chain sale anchoring with Mint-Era Date Guard (Dec 2022 - Mid 2024 9-580 TON sales NEVER drag down 2026 numbers!)
 	compsMean := 0.0
 	if len(comps) > 0 {
 		totalCompPrice := 0.0
@@ -683,31 +729,35 @@ func (e *ValuationEngine) computeValuation(ctx context.Context, normNumber strin
 	}
 
 	years := 0.0
-	if latestExactSaleTON > 0 {
+	isModernRealizedSale := latestExactSaleTON >= minFloor*0.85 && !latestSaleDate.IsZero() && latestSaleDate.Year() >= 2025
+	if isModernRealizedSale {
 		priceBasis = "exact_asset_realized_sale_anchor"
-
-		if !latestSaleDate.IsZero() {
-			years = time.Since(latestSaleDate).Hours() / (24 * 365.25)
-		}
-		// Time-decayed anchor: recent sales strongly anchor; older sales decay smoothly towards hedonic estimate
-		decayWeight := math.Exp(-0.12 * math.Max(0, years))
-		marketAdjustedSale := latestExactSaleTON * (1.0 + (fngMult-1.0)*0.3)
-		anchoredPrice := marketAdjustedSale*decayWeight + rawEstimateTON*(1.0-decayWeight)
-
-		// Down-market responsiveness (AC-P1-002: no hard clamp to past high sales)
-		if compsMean > 0 && compsMean < latestExactSaleTON {
-			cohortDownRatio := compsMean / latestExactSaleTON
-			blendedAnchor := (latestExactSaleTON * cohortDownRatio * decayWeight) + (rawEstimateTON * (1.0 - decayWeight))
-			if rawEstimateTON < blendedAnchor {
-				rawEstimateTON = blendedAnchor
-			}
-		} else {
-			if rawEstimateTON < anchoredPrice {
-				rawEstimateTON = anchoredPrice
-			}
-		}
+		years = time.Since(latestSaleDate).Hours() / (24 * 365.25)
+		decayWeight := math.Exp(-0.18 * math.Max(0, years))
+		marketAdjustedSale := latestExactSaleTON * (1.0 + (fngMult-1.0)*0.25)
+		// Two-sided gravity toward modern 2025-2026 realized clearing sale
+		rawEstimateTON = marketAdjustedSale*decayWeight + rawEstimateTON*(1.0-decayWeight)
 		if rawEstimateTON > maxCeiling {
 			maxCeiling = rawEstimateTON * 1.25
+		}
+	} else if latestExactSaleTON > rawEstimateTON && !latestSaleDate.IsZero() && latestSaleDate.Year() >= 2024 {
+		// High-value 2024 grail sale above hedonic prior
+		years = time.Since(latestSaleDate).Hours() / (24 * 365.25)
+		decayWeight := math.Exp(-0.15 * math.Max(0, years))
+		rawEstimateTON = latestExactSaleTON*decayWeight + rawEstimateTON*(1.0-decayWeight)
+		priceBasis = "exact_asset_realized_sale_anchor"
+	}
+
+	// Live Fragment Single-Number Orderbook No-Arbitrage Anchor:
+	// 1) Active Buy-Now ask <= 1.45x hedonic estimate acts as executable fair-value ceiling (0.96x BuyNow).
+	// 2) Active real Highest Bid > estimate acts as hard executable floor.
+	if liveNumSnap != nil {
+		if liveNumSnap.Status == "for_sale" && liveNumSnap.BuyNowTON >= minFloor*0.90 && liveNumSnap.BuyNowTON <= rawEstimateTON*1.45 {
+			rawEstimateTON = math.Max(minFloor, liveNumSnap.BuyNowTON*0.96)
+			priceBasis = "fragment_live_buy_now_anchored"
+		} else if liveNumSnap.Status == "on_auction" && !liveNumSnap.IsMinimumUnbid && liveNumSnap.CurrentBidTON > rawEstimateTON {
+			rawEstimateTON = liveNumSnap.CurrentBidTON
+			priceBasis = "fragment_live_highest_bid_anchored"
 		}
 	}
 
@@ -730,7 +780,7 @@ func (e *ValuationEngine) computeValuation(ctx context.Context, normNumber strin
 
 	// Invariant: no asset in a closed collection trades below baseline minimum floor.
 	// In down-market conditions (compsMean < latestExactSaleTON), lowTON may decrease below previous sale (AC-P1-002: no hard clamp).
-	if latestExactSaleTON > 0 && (compsMean == 0 || compsMean >= latestExactSaleTON) && years < 1.0 {
+	if isModernRealizedSale && (liveNumSnap == nil || liveNumSnap.Status != "for_sale") && (compsMean == 0 || compsMean >= latestExactSaleTON) && years < 1.0 {
 		if lowTON < latestExactSaleTON*0.85 {
 			lowTON = roundPrice(latestExactSaleTON * 0.85)
 		}
@@ -998,7 +1048,7 @@ func (e *ValuationEngine) computeValuation(ctx context.Context, normNumber strin
 		PriceContributions:    priceContrib,
 		SellingProbability:    sellingProb,
 		ModelCard:             modelCard,
-		LiveListing:           e.buildLiveListingStatus(ctx, normNumber, expectedTON, tonUsdRate, fragmentURL, history.IsSold),
+		LiveListing:           e.buildLiveListingStatus(ctx, normNumber, expectedTON, tonUsdRate, fragmentURL, history.IsSold, liveNumSnap),
 		CombinatorialScarcity: buildCombinatorialScarcity(fv),
 		BinaryForensics:       ComputeNumberBinaryForensics(normNumber, fv, ""),
 		LayaSystemOne:         layaNumberRes,
@@ -1855,7 +1905,7 @@ func (e *ValuationEngine) resolveLiveStandardFloorTON(ctx context.Context) float
 	return resolved
 }
 
-func (e *ValuationEngine) buildLiveListingStatus(ctx context.Context, normNumber string, expectedTON, tonUsdRate float64, fragmentURL string, isSold bool) *NumberLiveListingDto {
+func (e *ValuationEngine) buildLiveListingStatus(ctx context.Context, normNumber string, expectedTON, tonUsdRate float64, fragmentURL string, isSold bool, liveNumSnap *LiveFragmentNumberSnapshot) *NumberLiveListingDto {
 	status := "unlisted"
 	if isSold {
 		status = "sold"
@@ -1863,7 +1913,19 @@ func (e *ValuationEngine) buildLiveListingStatus(ctx context.Context, normNumber
 	venue := "Fragment"
 	var askTON float64
 
-	if e.db != nil && e.db.Pool != nil {
+	if liveNumSnap != nil {
+		if liveNumSnap.Status == "for_sale" && liveNumSnap.BuyNowTON > 0 {
+			status = "for_sale"
+			askTON = liveNumSnap.BuyNowTON
+		} else if liveNumSnap.Status == "on_auction" && liveNumSnap.CurrentBidTON > 0 {
+			status = "on_auction"
+			askTON = liveNumSnap.CurrentBidTON
+		} else if liveNumSnap.Status == "sold" {
+			status = "sold"
+		}
+	}
+
+	if askTON == 0 && e.db != nil && e.db.Pool != nil {
 		var askNano, bidNano int64
 		var lType, vName string
 		if err := e.db.Pool.QueryRow(ctx, `

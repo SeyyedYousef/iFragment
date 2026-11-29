@@ -394,5 +394,50 @@ func TestHumanPsychology_MirrorsQuadRepeatsAndRhythm(t *testing.T) {
 	}
 }
 
+func TestOverhaul_RightBlockRecencyAndGenesis2026Calibration(t *testing.T) {
+	engine := NewValuationEngine(nil, nil, nil)
+	ctx := context.Background()
+
+	eval := func(n string) float64 {
+		v, err := engine.Valuate(ctx, n)
+		if err != nil {
+			t.Fatalf("Valuate(%q) failed: %v", n, err)
+		}
+		f, _ := v.ExpectedTON.Float64()
+		return f
+	}
+
+	// 1. Human Recency Effect: Clean 4-digit ending (+888 0379 2424) MUST beat clean opening + random ending (+888 0303 6941)
+	rightClean := eval("+888 0379 2424")
+	leftClean := eval("+888 0303 6941")
+	if rightClean <= leftClean*1.35 {
+		t.Errorf("Right-block recency violated: +888 0379 2424 (%.2f) must exceed +888 0303 6941 (%.2f) by >= 1.35x", rightClean, leftClean)
+	}
+
+	// 2. 2026 Genesis 4-Digit Scarcity & 5-Eight Prefix Crown (+888 8865 > +888 8532 >= 150,000 TON)
+	genBase := eval("+888 8532")
+	gen5Eight := eval("+888 8865")
+	gen8800 := eval("+888 8800")
+	if genBase < 150000.0 {
+		t.Errorf("2026 Genesis baseline +888 8532 too low: got %.2f, want >= 150,000 TON", genBase)
+	}
+	if gen5Eight <= genBase*1.25 {
+		t.Errorf("Genesis 5-eight crown +888 8865 (%.2f) must clearly outrank random +888 8532 (%.2f)", gen5Eight, genBase)
+	}
+	if gen8800 < 420000.0 || gen8800 > 580000.0 {
+		t.Errorf("Genesis Anchor King +888 8800 = %.2f, want in [420,000, 580,000] TON", gen8800)
+	}
+
+	// 3. Full 136,566 Corpus Histogram sum check
+	totalHist := 0
+	for _, cnt := range TrainedCorpus136566Histograms["max_run"] {
+		totalHist += cnt
+	}
+	if totalHist != 136566 {
+		t.Errorf("TrainedCorpus136566Histograms['max_run'] sum = %d, want exact 136566", totalHist)
+	}
+}
+
+
 
 

@@ -1083,6 +1083,10 @@ var OfficialBackdrops = map[string]struct {
 		Permille: 20,
 		Colors:   BackdropColorSet{CenterHex: "#363738", EdgeHex: "#0E0F0F", PatternHex: "#6C6868", TextHex: "#8C8F91"},
 	},
+	"Onyx Black": {
+		Permille: 20,
+		Colors:   BackdropColorSet{CenterHex: "#363738", EdgeHex: "#0E0F0F", PatternHex: "#6C6868", TextHex: "#B5B8BA"},
+	},
 	"Obsidian Matrix": {
 		Permille: 25,
 		Colors:   BackdropColorSet{CenterHex: "#111111", EdgeHex: "#1A1A1A", PatternHex: "#333333", TextHex: "#FFFFFF"},
@@ -1231,6 +1235,17 @@ func ResolveBackdrop(name string) (string, int, BackdropColorSet, bool) {
 func ResolveSymbol(name string) (string, int, string, bool) {
 	if sym, ok := OfficialSymbols[name]; ok {
 		return name, sym.Permille, sym.Tier, true
+	}
+	normTarget := strings.ToLower(strings.TrimSpace(name))
+	for k, sym := range OfficialSymbols {
+		if strings.ToLower(k) == normTarget {
+			return k, sym.Permille, sym.Tier, true
+		}
+	}
+	if GlobalCatalog != nil {
+		if matchedName, perm, tier, ok := GlobalCatalog.ResolveSymbol(name); ok {
+			return matchedName, perm, tier, true
+		}
 	}
 	def := OfficialSymbols["Aero Crest"]
 	return "Aero Crest", def.Permille, def.Tier, false

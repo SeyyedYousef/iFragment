@@ -71,6 +71,7 @@ func (e *SemanticEngine) Score(ctx context.Context, username string) *SemanticRe
 
 	viterbiSeg := ViterbiSegmentUsername(username)
 	shadowRes := DetectTypoOrPhoneticShadow(username)
+	compProfile := AnalyzeCompoundAndNameProfile(username, viterbiSeg)
 
 	// 2. Run all 5 signals in parallel (Signal 5: Laya System 1 Decision Pass)
 	var (
@@ -178,7 +179,17 @@ func (e *SemanticEngine) Score(ctx context.Context, username string) *SemanticRe
 				wordFreqScore = math.Max(wordFreqScore, 82)
 			} else if p, ok := HistoricalSales[lowerU]; ok && p >= 25000 {
 				wordFreqScore = math.Max(wordFreqScore, 82)
+			} else if compProfile.IsPersonalFirstName {
+				wordFreqScore = math.Max(wordFreqScore, 62)
 			}
+		}
+
+		// Multi-word compounds must NOT inherit single-word headword Zipf scores (90-100):
+		// Negative/possessive compounds (@lowtrust, @myboy, @badbank) cap at <= 20; normal 2-word compounds (@bitnews, @cashrain) cap at <= 42.
+		if compProfile.HasNegativeModifier || compProfile.HasPossessivePrefix {
+			wordFreqScore = math.Min(wordFreqScore, 20.0)
+		} else if compProfile.IsMultiWordCompound && !compProfile.IsSingleWordHeadword {
+			wordFreqScore = math.Min(wordFreqScore, 42.0)
 		}
 	}()
 
@@ -333,10 +344,15 @@ func (e *SemanticEngine) Score(ctx context.Context, username string) *SemanticRe
 		}
 	}
 
-	// Compound Word Check (Viterbi DP + 2-word split fallback)
-	if !isDictionaryWord(cleanName) && RankWord(cleanName) == 0 {
+	// Compound Word & Personal Name Classification
+	if compProfile.IsPersonalFirstName && !shadowRes.IsShadow {
+		tags = append(tags, "personal_first_name")
+	}
+	if compProfile.HasNegativeModifier || compProfile.HasPossessivePrefix {
+		tags = append(tags, "compound_word", "negative_or_possessive_compound")
+	} else if !isDictionaryWord(cleanName) && RankWord(cleanName) == 0 {
 		_, _, isCompound := splitCompoundWordTwo(cleanName)
-		if isCompound || viterbiSeg.IsCleanCompound {
+		if isCompound || viterbiSeg.IsCleanCompound || compProfile.IsMultiWordCompound {
 			tags = append(tags, "compound_word")
 		}
 	}
@@ -400,21 +416,36 @@ func (e *SemanticEngine) Score(ctx context.Context, username string) *SemanticRe
 		totalScore = totalScore * 0.5 // Massive 50% penalty for unpronounceable gibberish
 	}
 
-	// Clamp to 0-100 and enforce Radio-Test / Typo-Shadow penalty (e.g. @mainer vs @miner, @walet vs @wallet)
+	// Clamp to 0-100 and enforce Radio-Test / Typo-Shadow & Negative/Possessive Compound penalties
 	if shadowRes.IsShadow {
 		tags = append(tags, "typo_phonetic_shadow")
 		wordFreqScore = math.Min(wordFreqScore, 8.0)
 		wikiScore = 0
 		totalScore = math.Min(totalScore, 24.0)
 		aiReason = fmt.Sprintf("Phonetic / Typo Shadow of @%s (%s) — fails Radio Test", shadowRes.CanonicalWord, shadowRes.ShadowType)
+	} else if compProfile.HasNegativeModifier {
+		wikiScore = 0
+		totalScore = math.Min(totalScore, 24.0)
+		aiReason = fmt.Sprintf("Negative modifier compound ('%s' + root) — severe commercial polarity discount", compProfile.ModifierMatched)
+	} else if compProfile.HasPossessivePrefix {
+		wikiScore = 0
+		totalScore = math.Min(totalScore, 28.0)
+		aiReason = fmt.Sprintf("Possessive/determiner compound ('%s' + noun) — non-primary brand handle", compProfile.ModifierMatched)
+	} else if compProfile.IsMultiWordCompound && !compProfile.IsSingleWordHeadword {
+		totalScore = math.Min(totalScore, 52.0)
 	}
 	totalScore = math.Max(0, math.Min(100, totalScore))
 
 	// 4. Convert score to price multiplier
-	isDict := !shadowRes.IsShadow && (isDictionaryWord(username) || isDictionaryWord(strings.ToLower(username)) || wordFreqScore >= 40)
+	isDict := !shadowRes.IsShadow && !compProfile.HasNegativeModifier && !compProfile.HasPossessivePrefix &&
+		!(compProfile.IsMultiWordCompound && !compProfile.IsSingleWordHeadword) &&
+		(isDictionaryWord(username) || isDictionaryWord(strings.ToLower(username)) || compProfile.IsPersonalFirstName || wordFreqScore >= 45)
 	multiplier := e.scoreToMultiplier(totalScore, len(username), tags, isDict)
 	if shadowRes.IsShadow && multiplier > 0.45 {
 		multiplier = 0.45
+	}
+	if (compProfile.HasNegativeModifier || compProfile.HasPossessivePrefix) && multiplier > 0.35 {
+		multiplier = 0.35
 	}
 
 	result := &SemanticResult{

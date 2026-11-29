@@ -23,10 +23,18 @@ type DynamicCatalog struct {
 	httpClient  *http.Client
 	mu          sync.RWMutex
 	collections map[string]CollectionMeta
+	models      map[string]map[string]ModelVariantMeta
 	backdrops   map[string]BackdropMeta
 	symbols     map[string]SymbolMeta
 	lastSynced  time.Time
 	isSyncing   bool
+}
+
+type ModelVariantMeta struct {
+	Name                     string
+	Permille                 int
+	MinCollectionPermille    int
+	MedianCollectionPermille int
 }
 
 type BackdropMeta struct {
@@ -68,6 +76,7 @@ func NewDynamicCatalog() *DynamicCatalog {
 			Timeout: 8 * time.Second,
 		},
 		collections: make(map[string]CollectionMeta),
+		models:      make(map[string]map[string]ModelVariantMeta),
 		backdrops:   make(map[string]BackdropMeta),
 		symbols:     make(map[string]SymbolMeta),
 	}
@@ -168,6 +177,7 @@ func (dc *DynamicCatalog) Sync(ctx context.Context) error {
 	}
 
 	newCollections := make(map[string]CollectionMeta)
+	newModels := make(map[string]map[string]ModelVariantMeta)
 	newBackdrops := make(map[string]BackdropMeta)
 	newSymbols := make(map[string]SymbolMeta)
 	var syncMu sync.Mutex
@@ -234,6 +244,43 @@ func (dc *DynamicCatalog) Sync(ctx context.Context) error {
 				normKey := strings.ReplaceAll(modelID, "_", "")
 				newCollections[normKey] = meta
 
+				// Models (store full per-collection 3D model rarity distribution)
+				if len(detail.Models) > 0 {
+					minPerm := 1000
+					perms := make([]int, 0, len(detail.Models))
+					for _, m := range detail.Models {
+						if m.RarityPermille > 0 {
+							perms = append(perms, m.RarityPermille)
+							if m.RarityPermille < minPerm {
+								minPerm = m.RarityPermille
+							}
+						}
+					}
+					medPerm := 20
+					if len(perms) > 0 {
+						for i := 0; i < len(perms); i++ {
+							for j := i + 1; j < len(perms); j++ {
+								if perms[j] < perms[i] {
+									perms[i], perms[j] = perms[j], perms[i]
+								}
+							}
+						}
+						medPerm = perms[len(perms)/2]
+					}
+					mMap := make(map[string]ModelVariantMeta, len(detail.Models))
+					for _, m := range detail.Models {
+						if m.Name != "" {
+							mMap[strings.ToLower(strings.TrimSpace(m.Name))] = ModelVariantMeta{
+								Name:                     m.Name,
+								Permille:                 m.RarityPermille,
+								MinCollectionPermille:    minPerm,
+								MedianCollectionPermille: medPerm,
+							}
+						}
+					}
+					newModels[modelID] = mMap
+				}
+
 				// Backdrops
 				for _, b := range detail.Backdrops {
 					if b.Name != "" {
@@ -272,14 +319,29 @@ func (dc *DynamicCatalog) Sync(ctx context.Context) error {
 	if len(newCollections) > 0 {
 		dc.mu.Lock()
 		dc.collections = newCollections
+		dc.models = newModels
 		dc.backdrops = newBackdrops
 		dc.symbols = newSymbols
 		dc.lastSynced = time.Now().UTC()
 		dc.mu.Unlock()
-		slog.Info("[DynamicCatalog] Sync successfully loaded live catalog", "collections", len(newCollections), "backdrops", len(newBackdrops), "symbols", len(newSymbols))
+		slog.Info("[DynamicCatalog] Sync successfully loaded live catalog", "collections", len(newCollections), "models_collections", len(newModels), "backdrops", len(newBackdrops), "symbols", len(newSymbols))
 	}
 
 	return nil
+}
+
+// ResolveModelVariant returns the exact synced rarity & collection distribution context for a 3D model variant.
+func (dc *DynamicCatalog) ResolveModelVariant(collectionKey, modelName string) (ModelVariantMeta, bool) {
+	dc.mu.RLock()
+	defer dc.mu.RUnlock()
+
+	normCol := NormalizeSlug(collectionKey)
+	if mMap, ok := dc.models[normCol]; ok {
+		if mv, found := mMap[strings.ToLower(strings.TrimSpace(modelName))]; found {
+			return mv, true
+		}
+	}
+	return ModelVariantMeta{}, false
 }
 
 // ResolveCollection finds collection metadata from live 24h synced catalog

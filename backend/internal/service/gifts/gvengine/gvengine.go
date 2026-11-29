@@ -465,51 +465,78 @@ func (e *ValuationEngine) computeValuation(ctx context.Context, ref *ParsedGiftR
 		modelVerified = true
 		if liveNFT.ModelRarityPct > 0 {
 			modelPct = liveNFT.ModelRarityPct
+		} else if traits.GlobalCatalog != nil {
+			if mv, ok := traits.GlobalCatalog.ResolveModelVariant(col.ModelID, modelKey); ok && mv.Permille > 0 {
+				modelPct = float64(mv.Permille) / 10.0
+			}
 		}
+	}
+
+	// Query live Fragment attribute-filtered floors (Model Floor, Backdrop Floor, Model+Backdrop Combo Floor, Direct Gift Page)
+	var liveTraitSnap *venues.LiveGiftTraitMarketSnapshot
+	if (e.db != nil || e.cache != nil || e.cryptoPriceSvc != nil) && liveNFT != nil {
+		qModel := ""
+		if modelVerified && !strings.EqualFold(modelKey, col.Name) {
+			qModel = modelKey
+		}
+		qBackdrop := strings.TrimSpace(liveNFT.Backdrop)
+		liveTraitSnap = venues.GetGlobalGiftTraitOracle().FetchLiveTraitSnapshot(ctx, col.ModelID, ref.SerialNumber, qModel, qBackdrop)
 	}
 
 	modelFloor := baseFloor
 	betaModel := 0.0
 	_, _, hasExplicitModelSkin, isPrestigeModelSkin := traits.InferModelColorProfile(col.ModelID, modelKey)
-	if e.giftsRepo != nil && modelVerified && modelKey != "" && !strings.EqualFold(modelKey, col.Name) {
-		if mf, ok := e.giftsRepo.GetModelFloor(ctx, ref.ModelID, modelKey); ok && mf.GreaterThan(decimal.Zero) {
-			f, _ := mf.Float64()
-			if f > modelFloor && f <= baseFloor*6.00 {
-				modelFloor = f
-			}
-		}
-	}
-	if col.CraftedFlag {
-		if baseFloor*1.25 > modelFloor {
-			modelFloor = baseFloor * 1.25
-		}
-		betaModel = math.Log(modelFloor / baseFloor)
-	} else if modelVerified && modelPct > 0 {
-		// Human Collector Skin Scarcity & Visual Desirability Curve:
-		// 0.1%-0.35% Mythic skins (e.g. Monument 0.3%, Gold Midas 0.2%) command 2.2x-3.4x floor;
-		// 0.4%-0.75% Legendary skins (e.g. Titanium 0.5%) command 1.65x-2.20x floor;
-		// 0.8%-1.4% Epic skins command 1.25x-1.60x floor;
-		// 1.4%-2.2% Named prestige/chromatic skins command 1.08x-1.20x floor.
-		skinMult := 1.00
-		switch {
-		case modelPct <= 0.35:
-			skinMult = 2.15 + 0.42*math.Log(0.40/math.Max(modelPct, 0.08))
-		case modelPct <= 0.75:
-			skinMult = 1.60 + ((0.75-modelPct)/0.40)*0.55
-		case modelPct <= 1.40:
-			skinMult = 1.22 + ((1.40-modelPct)/0.65)*0.36
-		case modelPct <= 2.20 && (isPrestigeModelSkin || hasExplicitModelSkin):
-			skinMult = 1.08 + ((2.20-modelPct)/0.80)*0.10
-		}
-		if isPrestigeModelSkin && skinMult > 1.0 {
-			skinMult *= 1.14 // Visual flex bonus for Gold, Blackout, Marble/Diamond/Titanium, Cyber/Neon skins
-		}
-		theoreticalModelFloor := baseFloor * skinMult
-		if theoreticalModelFloor > modelFloor {
-			modelFloor = theoreticalModelFloor
+	if liveTraitSnap != nil && liveTraitSnap.ModelFloorTON > 0 {
+		if liveTraitSnap.ModelFloorTON > modelFloor && liveTraitSnap.ModelFloorTON <= baseFloor*85.0 {
+			modelFloor = liveTraitSnap.ModelFloorTON
 		}
 		if modelFloor > baseFloor {
 			betaModel = math.Log(modelFloor / baseFloor)
+		}
+	} else {
+		if e.giftsRepo != nil && modelVerified && modelKey != "" && !strings.EqualFold(modelKey, col.Name) {
+			if mf, ok := e.giftsRepo.GetModelFloor(ctx, ref.ModelID, modelKey); ok && mf.GreaterThan(decimal.Zero) {
+				f, _ := mf.Float64()
+				if f > modelFloor && f <= baseFloor*25.00 {
+					modelFloor = f
+				}
+			}
+		}
+		if col.CraftedFlag {
+			if baseFloor*1.25 > modelFloor {
+				modelFloor = baseFloor * 1.25
+			}
+			betaModel = math.Log(modelFloor / baseFloor)
+		} else if modelVerified && modelPct > 0 {
+			// Calibrated Collector Skin Scarcity Curve when no active listing is currently on Fragment:
+			// 0.05%-0.15% Ultra-Mythic (1-in-1000 skins like Night Mare 0.1%) command 4.2x-6.8x floor;
+			// 0.16%-0.35% Mythic skins (Monument 0.3%, Gold Midas 0.2%) command 2.3x-3.8x floor;
+			// 0.4%-0.75% Legendary skins command 1.60x-2.20x floor;
+			// 0.8%-1.4% Epic skins command 1.22x-1.58x floor;
+			// 1.4%-2.2% Named prestige/chromatic skins command 1.08x-1.20x floor.
+			skinMult := 1.00
+			switch {
+			case modelPct <= 0.15:
+				skinMult = 4.20 + 1.45*math.Log(0.18/math.Max(modelPct, 0.05))
+			case modelPct <= 0.35:
+				skinMult = 2.25 + 0.65*math.Log(0.40/math.Max(modelPct, 0.15))
+			case modelPct <= 0.75:
+				skinMult = 1.60 + ((0.75-modelPct)/0.40)*0.55
+			case modelPct <= 1.40:
+				skinMult = 1.22 + ((1.40-modelPct)/0.65)*0.36
+			case modelPct <= 2.20 && (isPrestigeModelSkin || hasExplicitModelSkin):
+				skinMult = 1.08 + ((2.20-modelPct)/0.80)*0.10
+			}
+			if isPrestigeModelSkin && skinMult > 1.0 {
+				skinMult *= 1.15
+			}
+			theoreticalModelFloor := baseFloor * skinMult
+			if theoreticalModelFloor > modelFloor {
+				modelFloor = theoreticalModelFloor
+			}
+			if modelFloor > baseFloor {
+				betaModel = math.Log(modelFloor / baseFloor)
+			}
 		}
 	}
 
@@ -622,56 +649,74 @@ func (e *ValuationEngine) computeValuation(ctx context.Context, ref *ParsedGiftR
 	// Pure Gold, Ivory/White/Platinum, and Cyberpunk trade at 1.28x-1.45x;
 	// Vibrant Sapphire/Neon/Crimson/Emerald/Sakura trade at 1.10x-1.18x.
 	backdropFloor := baseFloor
-	if e.giftsRepo != nil && backdropCertainty == "exact" {
-		if bf, ok := e.giftsRepo.GetBackdropFloor(ctx, ref.ModelID, backdropKey); ok && bf.GreaterThan(decimal.Zero) {
-			f, _ := bf.Float64()
-			if f > backdropFloor && f <= baseFloor*5.00 {
-				backdropFloor = f
+	if liveTraitSnap != nil && liveTraitSnap.BackdropFloorTON > 0 && backdropCertainty == "exact" {
+		if liveTraitSnap.BackdropFloorTON > backdropFloor && liveTraitSnap.BackdropFloorTON <= baseFloor*25.0 {
+			backdropFloor = liveTraitSnap.BackdropFloorTON
+		}
+	} else {
+		if e.giftsRepo != nil && backdropCertainty == "exact" {
+			if bf, ok := e.giftsRepo.GetBackdropFloor(ctx, ref.ModelID, backdropKey); ok && bf.GreaterThan(decimal.Zero) {
+				f, _ := bf.Float64()
+				if f > backdropFloor && f <= baseFloor*12.00 {
+					backdropFloor = f
+				}
 			}
 		}
-	}
-	if backdropCertainty == "exact" {
-		switch {
-		case aestheticHarmony.BackdropColorFamily == "BLACK":
-			tierSMult := 2.25
-			switch col.ModelID {
-			case "swiss_watch", "plush_pepe", "durov_cap", "heart_locket", "resistance_dog", "scared_cat", "precious_peach", "loot_bag", "mini_oscar":
-				tierSMult = 2.65
-			}
-			if baseFloor*tierSMult > backdropFloor {
-				backdropFloor = baseFloor * tierSMult
-			}
-		case aestheticHarmony.BackdropColorFamily == "GOLD":
-			if baseFloor*1.42 > backdropFloor {
-				backdropFloor = baseFloor * 1.42
-			}
-		case aestheticHarmony.BackdropColorFamily == "WHITE":
-			if baseFloor*1.32 > backdropFloor {
-				backdropFloor = baseFloor * 1.32
-			}
-		case aestheticHarmony.PrestigeTier == traits.PrestigeTierS:
-			if baseFloor*1.28 > backdropFloor {
-				backdropFloor = baseFloor * 1.28
-			}
-		case aestheticHarmony.PrestigeTier == traits.PrestigeTierA ||
-			aestheticHarmony.BackdropColorFamily == "PINK" ||
-			aestheticHarmony.BackdropColorFamily == "RED" ||
-			aestheticHarmony.BackdropColorFamily == "BLUE" ||
-			aestheticHarmony.BackdropColorFamily == "PURPLE" ||
-			aestheticHarmony.BackdropColorFamily == "GREEN":
-			if baseFloor*1.12 > backdropFloor {
-				backdropFloor = baseFloor * 1.12
+		if backdropCertainty == "exact" {
+			switch {
+			case aestheticHarmony.BackdropColorFamily == "BLACK":
+				tierSMult := 2.25
+				switch col.ModelID {
+				case "swiss_watch", "plush_pepe", "durov_cap", "heart_locket", "resistance_dog", "scared_cat", "precious_peach", "loot_bag", "mini_oscar":
+					tierSMult = 2.65
+				}
+				if baseFloor*tierSMult > backdropFloor {
+					backdropFloor = baseFloor * tierSMult
+				}
+			case aestheticHarmony.BackdropColorFamily == "GOLD":
+				if baseFloor*1.42 > backdropFloor {
+					backdropFloor = baseFloor * 1.42
+				}
+			case aestheticHarmony.BackdropColorFamily == "WHITE":
+				if baseFloor*1.32 > backdropFloor {
+					backdropFloor = baseFloor * 1.32
+				}
+			case aestheticHarmony.PrestigeTier == traits.PrestigeTierS:
+				if baseFloor*1.28 > backdropFloor {
+					backdropFloor = baseFloor * 1.28
+				}
+			case aestheticHarmony.PrestigeTier == traits.PrestigeTierA ||
+				aestheticHarmony.BackdropColorFamily == "PINK" ||
+				aestheticHarmony.BackdropColorFamily == "RED" ||
+				aestheticHarmony.BackdropColorFamily == "BLUE" ||
+				aestheticHarmony.BackdropColorFamily == "PURPLE" ||
+				aestheticHarmony.BackdropColorFamily == "GREEN":
+				if baseFloor*1.12 > backdropFloor {
+					backdropFloor = baseFloor * 1.12
+				}
 			}
 		}
 	}
 
-	// Dominant Floor Architecture: F_dominant = max(F_collection, F_model, F_backdrop)
+	// Dominant Floor Architecture: F_dominant = max(F_collection, F_model, F_backdrop, F_combo)
 	dominantFloor := math.Max(baseFloor, math.Max(modelFloor, backdropFloor))
 	dominantFloorDriver := "collection_floor"
 	if backdropFloor > baseFloor*1.01 && backdropFloor >= modelFloor {
 		dominantFloorDriver = "backdrop_floor"
 	} else if modelFloor > baseFloor*1.01 {
 		dominantFloorDriver = "model_floor"
+	}
+
+	comboFloorObserved := false
+	if liveTraitSnap != nil && liveTraitSnap.ComboFloorTON > 0 && backdropCertainty == "exact" && modelVerified {
+		maxSingleTrait := math.Max(modelFloor, backdropFloor)
+		if liveTraitSnap.ComboAskCount >= 2 || liveTraitSnap.ComboFloorTON <= maxSingleTrait*2.40 {
+			comboFloorObserved = true
+			if liveTraitSnap.ComboFloorTON > dominantFloor {
+				dominantFloor = liveTraitSnap.ComboFloorTON
+				dominantFloorDriver = "combo_model_backdrop_floor"
+			}
+		}
 	}
 	beta0 := math.Log(dominantFloor)
 
@@ -728,24 +773,24 @@ func (e *ValuationEngine) computeValuation(ctx context.Context, ref *ParsedGiftR
 	// Axis 7: Multi-Dimensional Joint Statistical Rarity & Surprisal
 	jointRarity := traits.ComputeJointRarity(col.TotalSupply, ref.SerialNumber, backdropPermille, symbolPermille, col.CraftedFlag)
 
-	// Multiplicative Trait Compounding & Color-Match Synergy Over Dominant Floor:
-	// Previously max(modelFloor, backdropFloor) discarded the smaller rare trait completely!
-	// Now when BOTH model AND backdrop carry independent collector value, we compound 75% of the secondary log-lift,
-	// AND multiply by the human Color-Match / Contrast synergy (e.g. Black-on-Black, Monument+Ivory White, Sky High+Neon Blue, Titanium+Black).
+	// Bounded Sub-Additive Log Synergy Over Dominant Floor:
+	// When live ComboFloorTON is already observed on Fragment, Model+Backdrop interaction is already priced in beta0.
+	// Otherwise, combine secondary trait lift sub-additively (35% weight, capped) + calibrated color-match premium.
 	synergyBonus := 0.0
-	if hasSpecialFeature {
+	if hasSpecialFeature && !comboFloorObserved {
 		smallerTraitFloor := math.Min(modelFloor, backdropFloor)
-		if smallerTraitFloor > baseFloor*1.04 {
+		if smallerTraitFloor > baseFloor*1.06 {
 			secondaryLogLift := math.Log(smallerTraitFloor / baseFloor)
-			synergyBonus += secondaryLogLift * 0.78
+			synergyBonus += math.Min(0.30, secondaryLogLift*0.35)
 		}
 		if backdropCertainty == "exact" && modelVerified && aestheticHarmony.ColorSynergyMultiplier > 1.02 {
-			synergyBonus += math.Log(aestheticHarmony.ColorSynergyMultiplier)
-		} else if backdropCertainty == "exact" && aestheticHarmony.ThemeMatchRating == "PERFECT_MATCH" {
-			synergyBonus += 0.10
+			effectiveColorMult := 1.0 + (aestheticHarmony.ColorSynergyMultiplier-1.0)*0.65
+			synergyBonus += math.Log(effectiveColorMult)
+		} else if backdropCertainty == "exact" && !modelVerified && aestheticHarmony.ThemeMatchRating == "PERFECT_MATCH" {
+			synergyBonus += 0.08
 		}
-		if jointRarity.BetaSynergy > 0 && (betaSerial > 0.15 || (backdropCertainty == "exact" && modelVerified && modelPct <= 1.0)) {
-			synergyBonus += math.Min(0.25, jointRarity.BetaSynergy*0.30)
+		if jointRarity.BetaSynergy > 0 && betaSerial > 0.20 {
+			synergyBonus += math.Min(0.18, jointRarity.BetaSynergy*0.22)
 		}
 	}
 
@@ -798,7 +843,7 @@ func (e *ValuationEngine) computeValuation(ctx context.Context, ref *ParsedGiftR
 
 	rawEstimateGRAM := math.Exp(finalLogP)
 
-	// Apply Laya AI Visual Synergy Multiplier ONLY when item is in SPECIAL_COLLECTOR_GRAIL regime
+	// Apply Laya AI Visual Synergy Multiplier (strictly bounded [0.95, 1.06] so it never double-counts color/model floors)
 	layaMult := 1.0
 	layaScore := 7
 	layaAppeal := "floor_sweeper"
@@ -806,7 +851,12 @@ func (e *ValuationEngine) computeValuation(ctx context.Context, ref *ParsedGiftR
 		layaScore = layaRes.TraitSynergyScore
 		layaAppeal = layaRes.CollectorAppeal
 		if hasSpecialFeature && layaRes.SynergyMultiplier > 0 {
-			layaMult = 1.0 + (layaRes.SynergyMultiplier-1.0)*0.70
+			layaMult = 1.0 + (layaRes.SynergyMultiplier-1.0)*0.22
+			if layaMult > 1.06 {
+				layaMult = 1.06
+			} else if layaMult < 0.95 {
+				layaMult = 0.95
+			}
 			rawEstimateGRAM = rawEstimateGRAM * layaMult
 		}
 	}
@@ -816,6 +866,20 @@ func (e *ValuationEngine) computeValuation(ctx context.Context, ref *ParsedGiftR
 	if e.giftsRepo != nil {
 		if s, err := e.giftsRepo.GetLastSaleForGift(ctx, ref.ModelID, ref.SerialNumber); err == nil && s != nil {
 			lastSaleRecord = s
+		}
+	}
+	if lastSaleRecord == nil && liveTraitSnap != nil && liveTraitSnap.DirectLastSoldTON > 0 {
+		soldAt := liveTraitSnap.DirectLastSoldAt
+		if soldAt.IsZero() {
+			soldAt = time.Now().Add(-7 * 24 * time.Hour)
+		}
+		lastSaleRecord = &repository.GiftSaleRecord{
+			GiftID:        ref.GiftID,
+			ModelID:       ref.ModelID,
+			SerialNumber:  ref.SerialNumber,
+			Venue:         "Fragment",
+			SalePriceGRAM: decimal.NewFromFloat(liveTraitSnap.DirectLastSoldTON),
+			SaleDate:      soldAt,
 		}
 	}
 
@@ -893,6 +957,21 @@ func (e *ValuationEngine) computeValuation(ctx context.Context, ref *ParsedGiftR
 			priceBasis = "direct_last_sale_anchored"
 		} else {
 			priceBasis = "market_floor_guaranteed"
+		}
+	}
+
+	// Direct Single-Gift Fragment Orderbook No-Arbitrage Anchor:
+	// 1) Never value an item above an active Buy-Now listing of that exact serial on Fragment (unless seller misclick below floor).
+	// 2) Never value an item below an active executable Highest Bid on Fragment.
+	if liveTraitSnap != nil {
+		if liveTraitSnap.DirectBuyNowTON >= baseFloor*0.90 && liveTraitSnap.DirectBuyNowTON <= rawEstimateGRAM*1.35 {
+			anchoredAsk := math.Max(baseFloor, liveTraitSnap.DirectBuyNowTON*0.96)
+			rawEstimateGRAM = anchoredAsk
+			priceBasis = "fragment_direct_buy_now_anchored"
+		}
+		if liveTraitSnap.DirectHighestBid > rawEstimateGRAM {
+			rawEstimateGRAM = liveTraitSnap.DirectHighestBid
+			priceBasis = "fragment_direct_highest_bid_anchored"
 		}
 	}
 
@@ -1492,6 +1571,10 @@ func (e *ValuationEngine) resolveComps(ctx context.Context, ref *ParsedGiftRef, 
 				// Exclude ancient cycle-peak sales (> 45 days old) that exceed 1.65x current hedonic/floor value
 				daysAgo := now.Sub(s.SaleDate).Hours() / 24.0
 				if daysAgo > 45 && pGram > hedonicEst*1.65 {
+					continue
+				}
+				// Exclude common-model sales that sit far below a rare Model/Backdrop dominantFloor (e.g. 40 TON common horse vs 4,000 TON Night Mare)
+				if dominantFloor > 0 && pGram < dominantFloor*0.68 {
 					continue
 				}
 				// For floor-locked standard items, exclude unlabelled rare-trait outlier sales (> 1.45x dominantFloor)

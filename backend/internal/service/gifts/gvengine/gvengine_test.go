@@ -379,5 +379,41 @@ func TestHumanPsychology_ColorMatchingAcrossAllFamiliesAndSerials(t *testing.T) 
 	}
 }
 
+func TestBaseNounStrippingAndBlackBackdropColorMatrix(t *testing.T) {
+	// 1. "Steel Frog" on Plush Pepe + Emerald MUST strip "Frog" and classify as SILVER (NOT GREEN!)
+	emeraldColors := &traits.BackdropColorSet{CenterHex: "#78C585", EdgeHex: "#42A171"}
+	resSteelEmerald := traits.EvaluateAestheticHarmonyWithModel("plush_pepe", "Steel Frog", "Emerald", emeraldColors)
+	if resSteelEmerald.ModelColorFamily != "SILVER" {
+		t.Errorf("expected Steel Frog to classify as SILVER after base-noun stripping, got %s", resSteelEmerald.ModelColorFamily)
+	}
+	if resSteelEmerald.IsMonochromeColorMatch || resSteelEmerald.ColorSynergyMultiplier > 1.05 {
+		t.Errorf("Steel Frog + Emerald must NOT trigger false green twin synergy: match=%v mult=%.2f",
+			resSteelEmerald.IsMonochromeColorMatch, resSteelEmerald.ColorSynergyMultiplier)
+	}
+
+	// 2. "Night Mare" on Hoarse Horse MUST preserve compound "nightmare" -> BLACK prestige skin
+	_, famNM, explicitNM, prestigeNM := traits.InferModelColorProfile("hoarse_horse", "Night Mare")
+	if famNM != "BLACK" || !explicitNM || !prestigeNM {
+		t.Errorf("expected Night Mare -> BLACK explicit prestige skin, got fam=%s explicit=%v prestige=%v", famNM, explicitNM, prestigeNM)
+	}
+
+	// 3. Black Backdrop Matrix differentiation: Blackout > Gold/Luxury > Steel > Brown/Earthy
+	onyxColors := &traits.BackdropColorSet{CenterHex: "#363738", EdgeHex: "#0E0F0F"}
+	blackOnBlack := traits.EvaluateAestheticHarmonyWithModel("hoarse_horse", "Night Mare", "Onyx Black", onyxColors)
+	goldOnBlack := traits.EvaluateAestheticHarmonyWithModel("plush_pepe", "Gold Midas", "Onyx Black", onyxColors)
+	steelOnBlack := traits.EvaluateAestheticHarmonyWithModel("plush_pepe", "Steel Frog", "Onyx Black", onyxColors)
+	brownOnBlack := traits.EvaluateAestheticHarmonyWithModel("plush_pepe", "Chocolate Frog", "Onyx Black", onyxColors)
+
+	if !(blackOnBlack.ColorSynergyMultiplier > goldOnBlack.ColorSynergyMultiplier &&
+		goldOnBlack.ColorSynergyMultiplier > steelOnBlack.ColorSynergyMultiplier &&
+		steelOnBlack.ColorSynergyMultiplier > brownOnBlack.ColorSynergyMultiplier &&
+		brownOnBlack.ColorSynergyMultiplier == 1.0) {
+		t.Errorf("Black-Backdrop matrix hierarchy violated: blackout=%.2f gold=%.2f steel=%.2f brown=%.2f",
+			blackOnBlack.ColorSynergyMultiplier, goldOnBlack.ColorSynergyMultiplier,
+			steelOnBlack.ColorSynergyMultiplier, brownOnBlack.ColorSynergyMultiplier)
+	}
+}
+
+
 
 

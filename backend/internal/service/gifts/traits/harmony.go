@@ -262,35 +262,91 @@ func containsAnyKeyword(text string, keywords ...string) bool {
 	return false
 }
 
+var baseCollectibleObjectNouns = map[string]bool{
+	"frog": true, "toad": true, "pepe": true, "cat": true, "dog": true,
+	"hound": true, "pup": true, "horse": true, "mare": true, "pony": true,
+	"cap": true, "hat": true, "helmet": true, "bear": true, "teddy": true,
+	"bunny": true, "rabbit": true, "snake": true, "locket": true, "ring": true,
+	"watch": true, "clock": true, "cake": true, "cupcake": true, "bottle": true,
+	"potion": true, "box": true, "bag": true, "cigar": true, "lamp": true,
+	"candle": true, "cookie": true, "skull": true, "medal": true, "calendar": true,
+	"pen": true, "book": true, "mask": true, "mug": true, "cup": true,
+	"broom": true, "sock": true, "boot": true, "shoe": true, "glove": true,
+	"scarf": true, "tie": true, "doll": true, "toy": true, "plush": true,
+}
+
+// stripCollectionBaseNouns removes base object/animal words (e.g. "Frog" in "Steel Frog")
+// while preserving multi-word skin archetypes like "Night Mare" -> "nightmare".
+func stripCollectionBaseNouns(collectionID, modelVariantName string) string {
+	mLower := strings.ToLower(strings.TrimSpace(modelVariantName))
+	if mLower == "" {
+		return ""
+	}
+	// Preserve multi-word compound skin names before word-level noun stripping
+	mLower = strings.ReplaceAll(mLower, "night mare", "nightmare")
+	mLower = strings.ReplaceAll(mLower, "sub zero", "sub-zero")
+	mLower = strings.ReplaceAll(mLower, "dark knight", "darkknight")
+	mLower = strings.ReplaceAll(mLower, "black hole", "blackhole")
+
+	colWords := make(map[string]bool)
+	for _, w := range strings.FieldsFunc(strings.ToLower(collectionID), func(r rune) bool {
+		return r == '_' || r == '-' || r == ' ' || r == '\''
+	}) {
+		if len(w) >= 3 {
+			colWords[w] = true
+		}
+	}
+
+	rawTokens := strings.FieldsFunc(mLower, func(r rune) bool {
+		return r == ' ' || r == '_'
+	})
+	kept := make([]string, 0, len(rawTokens))
+	for _, tok := range rawTokens {
+		cleanTok := strings.Trim(tok, "-'\"()")
+		if cleanTok == "" {
+			continue
+		}
+		if colWords[cleanTok] || baseCollectibleObjectNouns[cleanTok] {
+			continue
+		}
+		kept = append(kept, cleanTok)
+	}
+	return strings.Join(kept, " ")
+}
+
 // InferModelColorProfile classifies a 3D model variant into a perceptual color family, representative hex,
 // whether the chromatic cue came from an explicit 3D variant skin (not a generic fallback), and whether the
 // skin belongs to a high-demand collector material archetype (Gold, Blackout, Diamond/Marble/Titanium, Cyber/Neon).
 func InferModelColorProfile(collectionID, modelVariantName string) (hex string, family string, explicit bool, prestigeSkin bool) {
-	mLower := strings.ToLower(strings.TrimSpace(modelVariantName))
+	rawLower := strings.ToLower(strings.TrimSpace(modelVariantName))
 	cLower := strings.ToLower(strings.TrimSpace(collectionID))
 	cSpaced := strings.ReplaceAll(cLower, "_", " ")
+	mLower := stripCollectionBaseNouns(collectionID, modelVariantName)
 
 	// Generic / unresolved model names do not carry explicit variant chromatic identity
-	isGeneric := mLower == "" || mLower == "original" || mLower == "default" || mLower == "standard" ||
-		mLower == "classic" || mLower == "normal" || mLower == cLower || mLower == cSpaced
+	isGeneric := rawLower == "" || mLower == "" || mLower == "original" || mLower == "default" || mLower == "standard" ||
+		mLower == "classic" || mLower == "normal" || rawLower == cLower || rawLower == cSpaced
 
 	if !isGeneric {
 		switch {
 		case containsAnyKeyword(mLower,
 			"midas", "gold", "golden", "aurum", "imperial", "royal", "crown", "pharaoh",
-			"trophy", "oscar", "champagne", "bullion", "bitcoin", "btc", "solar", "sun ",
+			"trophy", "oscar", "champagne", "bullion", "bitcoin", "btc", "solar", "sun",
 			"sunburst", "honey", "banana", "pikachu", "sponge", "cheese", "lemon", "wealth"):
 			return "#FFD700", "GOLD", true, true
 
 		case containsAnyKeyword(mLower,
-			"onyx", "obsidian", "black", "dark", "ninja", "shadow", "stealth", "batman",
+			"onyx", "obsidian", "black", "blackhole", "dark", "darkknight", "ninja", "shadow", "stealth", "batman",
 			"vader", "noir", "raven", "crow", "reaper", "venom", "panther", "eclipse",
 			"carbon", "coal", "soot", "graphite", "tuxedo", "void", "abyss", "phantom",
 			"nightmare", "goth", "ink", "matte"):
 			return "#121318", "BLACK", true, true
 
-		case containsAnyKeyword(mLower, "titanium", "gunmetal", "iron", " tungsten", "beskar", "cyborg"):
+		case containsAnyKeyword(mLower, "titanium", "gunmetal", "iron", "tungsten", "beskar", "cyborg"):
 			return "#2C3038", "BLACK", true, true
+
+		case containsAnyKeyword(mLower, "steel", "stainless", "nickel", "pewter", "mercury", "quicksilver", "aluminum", "alloy"):
+			return "#CBD5E1", "SILVER", true, true
 
 		case containsAnyKeyword(mLower,
 			"ivory", "marble", "monument", "statue", "alabaster", "porcelain", "white",
@@ -301,10 +357,10 @@ func InferModelColorProfile(collectionID, modelVariantName string) (hex string, 
 
 		case containsAnyKeyword(mLower,
 			"emerald", "jade", "pepemint", "matrix", "forest", "green", "goblin", "zombie",
-			"pepe", "frog", "toad", "toxic", "acid", "alien", "martian", "shrek", "hulk",
+			"toxic", "acid", "alien", "martian", "shrek", "hulk",
 			"clover", "shamrock", "mint", "lime", "dollar", "cash", "money", "cactus",
 			"matcha", "avocado", "pickle", "bamboo", "viper", "cobra", "camo"):
-			prestige := containsAnyKeyword(mLower, "emerald", "jade", "matrix", "pepe", "toxic", "alien", "dollar", "money")
+			prestige := containsAnyKeyword(mLower, "emerald", "jade", "matrix", "toxic", "alien", "dollar", "money")
 			return "#007A3D", "GREEN", true, prestige
 
 		case containsAnyKeyword(mLower,
@@ -627,6 +683,19 @@ func EvaluateAestheticHarmonyWithModel(modelID string, modelVariantName string, 
 			matchArchetype = "STEALTH_METALLIC_MONOCHROME"
 			colorSynergyMult = 1.78
 
+		case modelFamily == "SILVER" && (backdropFamily == "WHITE" || containsAnyKeyword(bdLower, "silver", "platinum", "steel", "grey", "gray")):
+			themeRating = "PERFECT_MATCH"
+			modelSynergyBonus = 0.14
+			isMonochromeMatch = true
+			matchArchetype = "METALLIC_SILVER_TWIN"
+			colorSynergyMult = 1.55
+
+		case modelFamily == "SILVER" && backdropFamily == "BLACK":
+			themeRating = "HIGH_SYNERGY"
+			modelSynergyBonus = 0.11
+			matchArchetype = "STEALTH_STEEL_ON_BLACK"
+			colorSynergyMult = 1.38
+
 		case modelFamily != "" && modelFamily == backdropFamily:
 			// Exact Perceptual Color Family Twin (Gold+Gold, White/Monument+Ivory White, Blue+Neon Blue, Pink+Sakura, Red+Crimson, Green+Emerald, Purple+Cyber)
 			themeRating = "PERFECT_MATCH"
@@ -644,29 +713,42 @@ func EvaluateAestheticHarmonyWithModel(modelID string, modelVariantName string, 
 				colorSynergyMult = 1.45
 			}
 
-		case de00ModelBackdrop <= 13.5:
+		case de00ModelBackdrop <= 13.5 && modelFamily != "SILVER":
 			themeRating = "PERFECT_MATCH"
 			modelSynergyBonus = 0.16
 			isMonochromeMatch = true
 			matchArchetype = "PURE_COLOR_TWIN"
 			colorSynergyMult = 1.58
 
-		case (backdropFamily == "BLACK" && (modelFamily == "GOLD" || modelFamily == "WHITE" || modelFamily == "RED" || modelFamily == "PURPLE")) ||
-			(modelFamily == "BLACK" && (backdropFamily == "GOLD" || backdropFamily == "WHITE" || backdropFamily == "RED")):
-			// High-Contrast Luxury Showcase (e.g. Gold Midas on Black, Diamond/White on Black, Black Panther on Gold)
+		case backdropFamily == "BLACK" && (modelFamily == "GOLD" || modelFamily == "WHITE"):
+			// Apex High-Contrast Luxury Showcase on Black Backdrop (Gold Midas on Black, Diamond/Marble/White on Black)
 			themeRating = "HIGH_SYNERGY"
-			modelSynergyBonus = 0.12
+			modelSynergyBonus = 0.13
 			matchArchetype = "LUXURY_CONTRAST"
 			colorSynergyMult = 1.42
 
-		case de00ModelBackdrop <= 20.0:
+		case backdropFamily == "BLACK" && isPrestigeSkin && (modelFamily == "RED" || modelFamily == "PURPLE" || modelFamily == "BLUE" || modelFamily == "GREEN" || modelFamily == "PINK"):
+			// Vibrant Neon/Gemstone Prestige Skin on Black Backdrop (Ruby/Cyber/Sapphire/Emerald on Black)
+			themeRating = "HIGH_SYNERGY"
+			modelSynergyBonus = 0.10
+			matchArchetype = "NEON_GEM_ON_BLACK"
+			colorSynergyMult = 1.28
+
+		case modelFamily == "BLACK" && (backdropFamily == "GOLD" || backdropFamily == "WHITE" || backdropFamily == "RED"):
+			// Dark Prestige Skin on Gold / White / Crimson Backdrop
+			themeRating = "HIGH_SYNERGY"
+			modelSynergyBonus = 0.11
+			matchArchetype = "LUXURY_CONTRAST"
+			colorSynergyMult = 1.35
+
+		case de00ModelBackdrop <= 20.0 && modelFamily != "SILVER" && backdropFamily != "BLACK":
 			themeRating = "HIGH_SYNERGY"
 			modelSynergyBonus = 0.09
 			isMonochromeMatch = true
 			matchArchetype = "ANALOGOUS_TWIN"
 			colorSynergyMult = 1.32
 
-		case de00ModelBackdrop <= 27.0:
+		case de00ModelBackdrop <= 27.0 && modelFamily != "SILVER" && backdropFamily != "BLACK":
 			themeRating = "HARMONIOUS"
 			modelSynergyBonus = 0.04
 			matchArchetype = "ANALOGOUS_HARMONY"
@@ -676,12 +758,13 @@ func EvaluateAestheticHarmonyWithModel(modelID string, modelVariantName string, 
 
 	switch modelID {
 	case "plush_pepe":
-		if harmonyClass == "EMERALD_VELVET" || harmonyClass == "OBSIDIAN_STEALTH" || strings.Contains(bdLower, "emerald") {
+		if (!hasExplicitModelColor || modelFamily == "GREEN" || backdropFamily == "BLACK") &&
+			(harmonyClass == "EMERALD_VELVET" || harmonyClass == "OBSIDIAN_STEALTH" || strings.Contains(bdLower, "emerald")) {
 			themeRating = "PERFECT_MATCH"
 			if modelSynergyBonus < 0.12 {
 				modelSynergyBonus = 0.12
 			}
-			if hasExplicitModelColor && de00ModelBackdrop <= 22.0 {
+			if hasExplicitModelColor && modelFamily == "GREEN" && de00ModelBackdrop <= 22.0 {
 				isMonochromeMatch = true
 			}
 		} else if harmonyClass == "CYBER_NEON" && themeRating != "PERFECT_MATCH" {
@@ -691,7 +774,8 @@ func EvaluateAestheticHarmonyWithModel(modelID string, modelVariantName string, 
 			}
 		}
 	case "durov_cap":
-		if harmonyClass == "OBSIDIAN_STEALTH" || harmonyClass == "MONOCHROMATIC_GOLD" {
+		if (!hasExplicitModelColor || modelFamily == "BLACK" || modelFamily == "GOLD") &&
+			(harmonyClass == "OBSIDIAN_STEALTH" || harmonyClass == "MONOCHROMATIC_GOLD") {
 			themeRating = "PERFECT_MATCH"
 			if modelSynergyBonus < 0.12 {
 				modelSynergyBonus = 0.12
@@ -709,7 +793,8 @@ func EvaluateAestheticHarmonyWithModel(modelID string, modelVariantName string, 
 			}
 		}
 	case "snoop_dogg":
-		if harmonyClass == "MONOCHROMATIC_GOLD" || strings.Contains(bdLower, "gold") {
+		if (!hasExplicitModelColor || modelFamily == "GOLD") &&
+			(harmonyClass == "MONOCHROMATIC_GOLD" || strings.Contains(bdLower, "gold")) {
 			themeRating = "PERFECT_MATCH"
 			if modelSynergyBonus < 0.14 {
 				modelSynergyBonus = 0.14

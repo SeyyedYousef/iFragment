@@ -852,6 +852,20 @@ func ClassifyUsername(username string) (segment string, charLen int16, features 
 	fittsBits, fittsErgo, handAltPct := ComputeFittsBiomechanics(lower)
 	kerningSym := ComputeOpticalKerningSymmetry(lower)
 	viterbiSeg := ViterbiSegmentUsername(lower)
+	compProfile := AnalyzeCompoundAndNameProfile(lower, viterbiSeg)
+	if compProfile.HasNegativeModifier || compProfile.HasPossessivePrefix {
+		isDict = false
+		comboRes.IsCombo = false
+		comboRes.Value = 0
+		affixRes.Bonus = 1.0
+		tierRes.Multiplier = 1.0
+		isAesthetic = false
+		hasBrandableSuffix = false
+	} else if compProfile.IsMultiWordCompound && !compProfile.IsSingleWordHeadword {
+		isDict = false
+	} else if compProfile.IsPersonalFirstName && !shadowRes.IsShadow {
+		isDict = true
+	}
 
 	features = MorphFeatures{
 		HasNumbers:             hasNumbers,
@@ -1091,6 +1105,7 @@ func (s *ValuationService) valuateInternal(ctx context.Context, username string,
 		marketappRealizedPrice float64
 		marketItem             *marketapp.ItemData
 		liveStatus             string
+		liveFragSnap           *fragment.LiveUsernameSnapshot
 	)
 
 	// Structured item data first: carries live sale state (bid, buy-now,
@@ -1124,27 +1139,25 @@ func (s *ValuationService) valuateInternal(ctx context.Context, username string,
 		return nil
 	})
 
-	// Live availability straight from Fragment
+	// Single-pass live Fragment snapshot: status, Buy-Now ask, active auction bid, bid count, and Ownership History sales
 	g.Go(func() error {
 		if s.fragmentClient == nil {
 			return nil
 		}
-		fCtx, cancelF := context.WithTimeout(gCtx, 1500*time.Millisecond)
+		fCtx, cancelF := context.WithTimeout(gCtx, 2800*time.Millisecond)
 		defer cancelF()
-		if st, err := s.fragmentClient.CheckUsername(fCtx, username); err == nil && st != fragment.StatusUnknown {
-			liveStatus = string(st)
+		snap, err := s.fragmentClient.FetchLiveSnapshot(fCtx, username)
+		if err != nil {
+			slog.Warn("Failed to fetch live Fragment username snapshot", "username", username, "error", err)
+			return nil
 		}
-		return nil
-	})
-
-	g.Go(func() error {
-		if s.fragmentClient != nil {
-			scrapeCtx, cancelScrape := context.WithTimeout(gCtx, 1200*time.Millisecond)
-			defer cancelScrape()
-			var err error
-			scrapedSales, err = s.fragmentClient.GetHistoricalSales(scrapeCtx, username)
-			if err != nil {
-				slog.Warn("Failed to scrape historical sales from Fragment (timeout or network)", "username", username, "error", err)
+		if snap != nil {
+			liveFragSnap = snap
+			if snap.Status != fragment.StatusUnknown {
+				liveStatus = string(snap.Status)
+			}
+			if len(snap.HistoricalSales) > 0 {
+				scrapedSales = snap.HistoricalSales
 			}
 		}
 		return nil
@@ -1231,8 +1244,22 @@ func (s *ValuationService) valuateInternal(ctx context.Context, username string,
 	// --- Phase 0.1: ANCHOR OVERRIDE & INJECTION WITH REALISTIC DATES ---
 	lowerUsername := strings.ToLower(username)
 	var anchorInjected bool
+	var canonicalAnchorInjected bool
+	var latestObservedRawSale float64
+	var latestObservedSaleDate time.Time
+	for _, tc := range targetComps {
+		rawP := tc.RawPriceTON
+		if rawP <= 0 {
+			rawP = tc.PriceTON
+		}
+		if rawP > 0 && (latestObservedSaleDate.IsZero() || tc.SaleDate.After(latestObservedSaleDate)) {
+			latestObservedRawSale = rawP
+			latestObservedSaleDate = tc.SaleDate
+		}
+	}
 
 	if saleRecord, ok := GetHistoricalSaleRecord(lowerUsername); ok && saleRecord.Price > 0 {
+		canonicalAnchorInjected = true
 		// Tier-0 Anchor Protection: when a flagship brand/headword has a high canonical anchor (>= 40,000 TON,
 		// e.g. @tether=180k, @miner=55k, @wallet=750k), filter out ancient early-2022 micro-sales (< 15% of anchor)
 		// so 3-4 pre-liquidity 500 TON rows cannot outvote the flagship anchor in WeightedMedian.
@@ -1583,30 +1610,19 @@ func (s *ValuationService) valuateInternal(ctx context.Context, username string,
 		}
 	}
 
-	// 4. Macro-Adjusted & Time-Decayed Historical Sale Anchor (Replaces rigid 1.05x bubble clamp)
+	// 4. Two-Sided Realized Sale Gravity & Canonical Anchor Floor
 	highestPastSale := 0.0
-	var highestPastSaleDate time.Time
 	for _, sale := range targetComps {
 		if sale.PriceTON > highestPastSale {
 			highestPastSale = sale.PriceTON
-			highestPastSaleDate = sale.SaleDate
 		}
 	}
-	if highestPastSale > 0 {
-		reasoning["historical_sale_floor_source"] = "database_or_fragment"
-		daysSinceSale := 0.0
-		if !highestPastSaleDate.IsZero() {
-			daysSinceSale = math.Max(0, now.Sub(highestPastSaleDate).Hours()/24.0)
-		}
-		// Recent sales (<= 120d) or canonical dictionary anchors preserve full weight; older peak-cycle sales decay smoothly
-		macroDecay := 1.05
-		if !anchorInjected && daysSinceSale > 120 {
-			macroDecay = math.Max(0.65, math.Exp(-0.00045*(daysSinceSale-120)))
-		}
-		macroAnchorTON := highestPastSale * macroDecay
+	realizedGravityAnchored := false
+	if canonicalAnchorInjected && highestPastSale > 0 {
+		reasoning["historical_sale_floor_source"] = "canonical_benchmark_anchor"
+		macroAnchorTON := highestPastSale * 1.05
 		reasoning["highest_past_sale_ton"] = highestPastSale
 		reasoning["macro_adjusted_anchor_ton"] = macroAnchorTON
-		reasoning["historical_sale_decay_factor"] = macroDecay
 		if expectedTONRaw < macroAnchorTON {
 			expectedTONRaw = macroAnchorTON
 			lowTONRaw = math.Min(highestPastSale, macroAnchorTON*0.92)
@@ -1615,14 +1631,48 @@ func (s *ValuationService) valuateInternal(ctx context.Context, username string,
 			}
 			reasoning["historical_sale_floor_applied"] = true
 		}
+	} else if latestObservedRawSale > 0 {
+		// Non-canonical username with an exact realized sale on Fragment/DB (e.g. @lowtrust=111, @party=1568, @ddzz=6074):
+		// Apply a TWO-SIDED Bayesian Gravity Anchor so prior-sliding never hallucinates 5,300 TON on a 111 TON handle!
+		reasoning["historical_sale_floor_source"] = "two_sided_realized_sale_gravity"
+		daysSinceSale := 0.0
+		if !latestObservedSaleDate.IsZero() {
+			daysSinceSale = math.Max(0, now.Sub(latestObservedSaleDate).Hours()/24.0)
+		}
+		macroFactor := 1.04
+		if daysSinceSale > 180 {
+			macroFactor = math.Max(0.75, math.Exp(-0.00035*(daysSinceSale-180)))
+		}
+		macroAnchorTON := latestObservedRawSale * macroFactor
+		reasoning["highest_past_sale_ton"] = latestObservedRawSale
+		reasoning["macro_adjusted_anchor_ton"] = macroAnchorTON
+		reasoning["historical_sale_decay_factor"] = macroFactor
+
+		blended := macroAnchorTON*0.80 + expectedTONRaw*0.20
+		minGravity := macroAnchorTON * 0.90
+		maxGravity := macroAnchorTON * 1.30
+		if blended < minGravity {
+			blended = minGravity
+		} else if blended > maxGravity {
+			blended = maxGravity
+		}
+		expectedTONRaw = blended
+		lowTONRaw = expectedTONRaw * 0.86
+		highTONRaw = expectedTONRaw * 1.20
+		realizedGravityAnchored = true
+		reasoning["two_sided_sale_gravity_applied"] = true
 	} else if marketappPrice > 0 {
-		// Secondary ask price is an upper-bound reference, not a guaranteed realized floor
 		reasoning["historical_sale_floor_source"] = "marketapp_live_ask_reference"
 		reasoning["live_ask_reference_ton"] = marketappPrice
 	}
 
-	// 5. Semantic KNN Comparable Floor (High-value status dictionary words)
-	if !anchorInjected && highestPastSale == 0 {
+	// 5. Semantic KNN Comparable Floor (Single-word verified dictionary headwords ONLY)
+	compProfile := AnalyzeCompoundAndNameProfile(lowerUsername, ViterbiSegmentation{
+		Tokens:          features.ViterbiTokens,
+		CoverageRatio:   features.ViterbiCoverage,
+		IsCleanCompound: features.IsCleanCompound,
+	})
+	if !anchorInjected && highestPastSale == 0 && !compProfile.IsMultiWordCompound && !compProfile.HasNegativeModifier && !compProfile.HasPossessivePrefix {
 		knnFloor := CalculateSemanticKNNFloor(username, features, semResult)
 		if knnFloor > 0 {
 			reasoning["knn_semantic_floor"] = knnFloor
@@ -1639,13 +1689,20 @@ func (s *ValuationService) valuateInternal(ctx context.Context, username string,
 		}
 	}
 
-	// 6. Gibberish, Copycat, and Typo/Phonetic Shadow Hard Caps
-	if (features.IsGibberish && !features.IsDictionary && features.FlowScore < 0.55) || features.HasCheapPrefix || features.HasCheapSuffix {
+	// 6. Copycat, Compound Polarity, Typo Shadow, and Length-Aware Gibberish Caps
+	// CRITICAL INVARIANT: 3-char (>=10,000 TON) and 4-char pure-alpha (>=5,050 TON, e.g. @ddzz=6,074 TON)
+	// protocol floors MUST NOT be wiped out to 25 TON by consonant-gibberish heuristics!
+	if features.HasCheapPrefix || features.HasCheapSuffix {
 		expectedTONRaw = math.Min(expectedTONRaw, 25.0)
 		lowTONRaw = math.Min(lowTONRaw, 15.0)
 		highTONRaw = math.Min(highTONRaw, 35.0)
-		reasoning["gibberish_copycat_hard_cap_applied"] = true
-	} else if features.IsTypoShadow && !anchorInjected && highestPastSale == 0 {
+		reasoning["copycat_affix_hard_cap_applied"] = true
+	} else if charLen >= 5 && features.IsGibberish && !features.IsDictionary && features.FlowScore < 0.55 && latestObservedRawSale == 0 && !canonicalAnchorInjected {
+		expectedTONRaw = math.Min(expectedTONRaw, 25.0)
+		lowTONRaw = math.Min(lowTONRaw, 15.0)
+		highTONRaw = math.Min(highTONRaw, 35.0)
+		reasoning["gibberish_hard_cap_applied"] = true
+	} else if features.IsTypoShadow && !canonicalAnchorInjected && latestObservedRawSale == 0 {
 		if charLen == 5 {
 			expectedTONRaw = math.Min(expectedTONRaw, 240.0)
 			lowTONRaw = math.Min(lowTONRaw, 160.0)
@@ -1656,46 +1713,156 @@ func (s *ValuationService) valuateInternal(ctx context.Context, username string,
 			highTONRaw = math.Min(highTONRaw, 120.0)
 		}
 		reasoning["typo_shadow_cap_applied"] = true
-	} else if charLen == 3 {
-		// 7. Protocol Length Floor (3-char: 10,000 TON)
-		minFloor := 10000.0
-		if features.HasUnderscore || features.HasNumbers {
-			minFloor = 2500.0
+	} else if (compProfile.HasNegativeModifier || compProfile.HasPossessivePrefix) && charLen >= 5 && !canonicalAnchorInjected && latestObservedRawSale == 0 {
+		// Negative/possessive compounds (@lowtrust, @myboy, @badbank, @fakecrypto) trade at 65-220 TON on Fragment
+		capVal := 185.0
+		if compProfile.HasNegativeModifier {
+			capVal = 135.0
 		}
-		if expectedTONRaw < minFloor {
-			expectedTONRaw = minFloor
+		if expectedTONRaw > capVal {
+			expectedTONRaw = capVal
 		}
-		if lowTONRaw < minFloor {
-			lowTONRaw = minFloor
+		if expectedTONRaw < 45.0 {
+			expectedTONRaw = 65.0
 		}
-		if highTONRaw < expectedTONRaw {
-			highTONRaw = expectedTONRaw * 1.2
+		lowTONRaw = expectedTONRaw * 0.72
+		highTONRaw = expectedTONRaw * 1.32
+		reasoning["negative_or_possessive_compound_cap_applied"] = true
+	} else if compProfile.IsMultiWordCompound && !compProfile.IsSingleWordHeadword && charLen >= 6 && !canonicalAnchorInjected && latestObservedRawSale == 0 {
+		// Empirical 2026 Fragment 2-word compounds (@bitnews=160.65, @cashrain=100, @daily_news=100) clear at ~95-450 TON
+		compoundCap := 420.0
+		if charLen == 6 && !features.HasUnderscore {
+			compoundCap = 680.0
+		} else if features.HasUnderscore || charLen >= 9 {
+			compoundCap = 240.0
 		}
-	} else if charLen == 4 {
-		// Dynamic 4-Character Floor: Fragment initial mint starts at 5,050 TON for premium/dictionary/CVCV 4-letter handles,
-		// while non-dictionary consonant clusters decay on Fragment auction toward ~1,850-2,800 TON clearing floor.
-		minFloor := 5050.0
-		if features.HasUnderscore || features.HasNumbers {
-			minFloor = 850.0
-		} else if !features.IsDictionary && features.FlowScore < 0.65 {
-			minFloor = 1850.0 + (features.FlowScore * 2200.0)
+		if expectedTONRaw > compoundCap {
+			expectedTONRaw = compoundCap*0.75 + math.Min(expectedTONRaw, compoundCap*2.0)*0.25
+			if expectedTONRaw > compoundCap*1.15 {
+				expectedTONRaw = compoundCap
+			}
+			lowTONRaw = expectedTONRaw * 0.75
+			highTONRaw = expectedTONRaw * 1.30
+			reasoning["empirical_compound_cap_applied"] = true
 		}
-		if expectedTONRaw < minFloor {
-			expectedTONRaw = minFloor
+	}
+
+	// 7. Protocol Length Floors & 4-Character Empirical Quantile Calibration (392 Fragment sales: P15=5,050, P50=5,442, P85=6,354 TON)
+	if !features.HasCheapPrefix && !features.HasCheapSuffix {
+		if charLen == 3 {
+			minFloor := 10000.0
+			if features.HasUnderscore || features.HasNumbers {
+				minFloor = 2500.0
+			}
+			if expectedTONRaw < minFloor {
+				expectedTONRaw = minFloor
+			}
+			if lowTONRaw < minFloor*0.90 {
+				lowTONRaw = minFloor * 0.90
+			}
+			if highTONRaw < expectedTONRaw*1.20 {
+				highTONRaw = expectedTONRaw * 1.20
+			}
+		} else if charLen == 4 {
+			if features.HasUnderscore || features.HasNumbers {
+				minFloor := 850.0
+				if segment == "numeric" {
+					minFloor = 1500.0
+				}
+				if expectedTONRaw < minFloor {
+					expectedTONRaw = minFloor
+					lowTONRaw = minFloor * 0.85
+					highTONRaw = math.Max(highTONRaw, expectedTONRaw*1.25)
+				}
+			} else if !canonicalAnchorInjected && latestObservedRawSale == 0 && !features.IsDictionary {
+				// Pure 4-letter alphabetical non-dictionary handle (e.g. @ddzz, @aaac, @bubu, @qwxz):
+				// Calibrate directly to empirical Fragment 4-char quantile cohorts!
+				q := Classify4CharAlphaPattern(lowerUsername, false, features.FlowScore)
+				reasoning["empirical_4char_cohort"] = q.CohortID
+				if expectedTONRaw < q.P15TON {
+					expectedTONRaw = q.P50TON
+				} else if expectedTONRaw > q.P85TON {
+					// Prevent asymmetric 3-repeats like @aaac from hallucinating 15,400 TON above market P85 (6,550 TON)
+					expectedTONRaw = q.P50TON*0.65 + q.P85TON*0.35
+				}
+				lowTONRaw = math.Max(5050.0*0.94, math.Min(q.P15TON, expectedTONRaw*0.90))
+				highTONRaw = math.Max(expectedTONRaw*1.16, q.P85TON)
+			} else {
+				// Dictionary or anchored 4-letter pure-alpha handle: protocol floor >= 5,050 TON
+				if expectedTONRaw < 5050.0 {
+					expectedTONRaw = 5050.0
+				}
+				if lowTONRaw < 5050.0*0.92 {
+					lowTONRaw = 5050.0 * 0.92
+				}
+				if highTONRaw < expectedTONRaw*1.18 {
+					highTONRaw = expectedTONRaw * 1.18
+				}
+			}
 		}
-		if lowTONRaw < minFloor*0.88 {
-			lowTONRaw = minFloor * 0.88
-		}
-		if highTONRaw < expectedTONRaw {
-			highTONRaw = expectedTONRaw * 1.25
+	}
+
+	// 8. Live Fragment Orderbook No-Arbitrage & Active Auction Reality Anchor
+	liveOrderbookAnchored := false
+	if liveFragSnap != nil && !canonicalAnchorInjected {
+		switch liveFragSnap.Status {
+		case fragment.StatusSale:
+			if liveFragSnap.BuyNowTON > 0 {
+				reasoning["fragment_live_buy_now_ton"] = liveFragSnap.BuyNowTON
+				// No-Arbitrage Ceiling: Fair value cannot exceed an active executable Buy-Now ask on Fragment (unless seller misclick < 50% of protocol floor)
+				minPlausible := 10.0
+				if charLen == 4 && !features.HasNumbers && !features.HasUnderscore {
+					minPlausible = 4500.0
+				}
+				if liveFragSnap.BuyNowTON >= minPlausible && liveFragSnap.BuyNowTON <= expectedTONRaw*1.35 {
+					expectedTONRaw = liveFragSnap.BuyNowTON * 0.95
+					lowTONRaw = expectedTONRaw * 0.86
+					highTONRaw = liveFragSnap.BuyNowTON * 1.05
+					liveOrderbookAnchored = true
+					reasoning["fragment_buy_now_ceiling_applied"] = true
+				}
+			}
+		case fragment.StatusAuction:
+			if liveFragSnap.CurrentBidTON > 0 {
+				reasoning["fragment_live_bid_ton"] = liveFragSnap.CurrentBidTON
+				reasoning["fragment_live_bid_unbid_reserve"] = liveFragSnap.IsMinimumUnbid
+				reasoning["fragment_live_bid_count"] = liveFragSnap.BidCount
+				if !liveFragSnap.IsMinimumUnbid {
+					// Real executable bid(s) on Fragment:
+					// 1) Never value below the active highest bid
+					if expectedTONRaw < liveFragSnap.CurrentBidTON {
+						expectedTONRaw = liveFragSnap.CurrentBidTON * 1.05
+						liveOrderbookAnchored = true
+					} else if liveFragSnap.BidCount <= 3 && liveFragSnap.CurrentBidTON < expectedTONRaw*0.55 && latestObservedRawSale == 0 {
+						// 2) Low-bid active auction reality check (e.g. @myboy sitting on auction at 179 TON):
+						// Pull inflated model priors down toward projected auction clearing range (1.15x - 1.35x current bid)
+						expectedTONRaw = liveFragSnap.CurrentBidTON * 1.22
+						liveOrderbookAnchored = true
+						reasoning["fragment_auction_reality_anchor_applied"] = true
+					}
+					if liveOrderbookAnchored {
+						lowTONRaw = liveFragSnap.CurrentBidTON
+						highTONRaw = math.Max(expectedTONRaw*1.25, liveFragSnap.CurrentBidTON*1.40)
+					}
+				} else if liveFragSnap.CurrentBidTON < expectedTONRaw && latestObservedRawSale == 0 {
+					// Unbid seller minimum reserve (0 bids): market refuses to pay CurrentBidTON right now!
+					expectedTONRaw = liveFragSnap.CurrentBidTON * 0.90
+					lowTONRaw = expectedTONRaw * 0.80
+					highTONRaw = liveFragSnap.CurrentBidTON * 1.05
+					liveOrderbookAnchored = true
+					reasoning["fragment_unbid_reserve_ceiling_applied"] = true
+				}
+			}
 		}
 	}
 
 	// --- Phase 1.1: QUANTILE & EMPIRICAL MAD BLEND CONFIDENCE INTERVALS ---
 	bandMethod := "default"
-	if !features.IsGibberish {
+	if realizedGravityAnchored || liveOrderbookAnchored {
+		bandMethod = "live_orderbook_or_realized_gravity"
+	} else if !features.IsGibberish || charLen <= 4 {
 		fixedPct := 0.30
-		if anchorInjected || highestPastSale > 0 {
+		if canonicalAnchorInjected || highestPastSale > 0 {
 			fixedPct = 0.15
 		}
 
@@ -1713,16 +1880,16 @@ func (s *ValuationService) valuateInternal(ctx context.Context, username string,
 
 			lowTONRaw = expectedTONRaw * math.Exp(-blendedWidth)
 			highTONRaw = expectedTONRaw * math.Exp(blendedWidth)
-			if anchorInjected || highestPastSale > 0 {
+			if canonicalAnchorInjected {
 				lowTONRaw = math.Max(lowTONRaw, highestPastSale)
 				highTONRaw = math.Max(highTONRaw, highestPastSale*1.05)
 			}
-		} else if anchorInjected || highestPastSale > 0 {
+		} else if canonicalAnchorInjected {
 			lowTONRaw = math.Max(expectedTONRaw*0.85, highestPastSale)
 			highTONRaw = math.Max(expectedTONRaw*1.15, highestPastSale*1.05)
 		} else {
-			lowTONRaw = expectedTONRaw * 0.70
-			highTONRaw = expectedTONRaw * 1.30
+			lowTONRaw = expectedTONRaw * 0.78
+			highTONRaw = expectedTONRaw * 1.25
 		}
 	}
 	reasoning["band_method"] = bandMethod
@@ -1931,6 +2098,16 @@ func (s *ValuationService) valuateInternal(ctx context.Context, username string,
 	dictData := GetDictionaryDetails(username)
 
 	liveMarket := buildLiveMarket(username, marketItem, liveStatus, expectedTON, tonRate)
+	if liveFragSnap != nil && liveMarket != nil {
+		if liveMarket.BuyNowTON == 0 && liveFragSnap.BuyNowTON > 0 {
+			liveMarket.BuyNowTON = liveFragSnap.BuyNowTON
+			liveMarket.BuyNowUSD = math.Round(liveFragSnap.BuyNowTON * tonRate)
+		}
+		if liveMarket.CurrentBidTON == 0 && liveFragSnap.CurrentBidTON > 0 {
+			liveMarket.CurrentBidTON = liveFragSnap.CurrentBidTON
+			liveMarket.CurrentBidUSD = math.Round(liveFragSnap.CurrentBidTON * tonRate)
+		}
+	}
 	marketContext := s.getMarketContext(ctx)
 	bestSaleDay, bestSaleHour := deriveBestListingWindow(exactSales)
 	priceBasis := &PriceBasisDto{
