@@ -28,6 +28,7 @@ type Config struct {
 	IntelCreditHandler      *handler.IntelCreditHandler
 	InvestorsHandler        *handler.InvestorsPublicHandler
 	GroupLeaderboardHandler *handler.GroupLeaderboardHandler
+	WalletHandler           *handler.WalletHandler
 }
 
 // RegisterAPIRoutes mounts API v1 sub-routes onto the router
@@ -158,6 +159,13 @@ func RegisterAPIRoutes(r chi.Router, cfg Config) {
 			r.With(middleware.AuthMiddleware).Post("/watchlist", cfg.GiftsHandler.ToggleWatchlist)
 			r.With(middleware.AuthMiddleware).Get("/watchlist", cfg.GiftsHandler.GetWatchlist)
 		})
+
+		// Deep TON Wallet X-Ray Intelligence
+		if cfg.WalletHandler != nil {
+			r.Route("/wallet", func(r chi.Router) {
+				r.With(middleware.NewStrictRateLimiter(cfg.Cache, 15, time.Minute)).Get("/intel", cfg.WalletHandler.GetWalletIntel)
+			})
+		}
 
 		r.Route("/collection", func(r chi.Router) {
 			r.Get("/stats", cfg.CollectionHandler.GetStats)

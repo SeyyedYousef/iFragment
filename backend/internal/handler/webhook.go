@@ -37,6 +37,7 @@ import (
 	"ifragment-backend/internal/service/numbers/features"
 	"ifragment-backend/internal/service/raffle"
 	"ifragment-backend/internal/service/username/avm"
+	"ifragment-backend/internal/service/wallet"
 	"ifragment-backend/internal/telemetry"
 
 	"github.com/go-chi/chi/v5"
@@ -63,9 +64,10 @@ type WebhookHandler struct {
 	cardGen            *cardgen.CardGenerator
 	settingsRepo       *repository.SettingsRepo
 	ownerRepo          *repository.OwnerRepo
-	templateRepo       *repository.BotTemplateRepo
+	templateRepo        *repository.BotTemplateRepo
 	groupLeaderboardSvc *service.GroupLeaderboardService
-	botClients         sync.Map // map[string]*telegram.BotAPIClient keyed by bot token
+	walletIntelService  *wallet.WalletIntelService
+	botClients          sync.Map // map[string]*telegram.BotAPIClient keyed by bot token
 }
 
 
@@ -131,6 +133,10 @@ func (h *WebhookHandler) SetOwnerRepo(r *repository.OwnerRepo) {
 
 func (h *WebhookHandler) SetTemplateRepo(r *repository.BotTemplateRepo) {
 	h.templateRepo = r
+}
+
+func (h *WebhookHandler) SetWalletIntelService(s *wallet.WalletIntelService) {
+	h.walletIntelService = s
 }
 
 func (h *WebhookHandler) SetPremiumGroupService(s *raffle.PremiumGroupService) {
@@ -986,6 +992,12 @@ func (h *WebhookHandler) handlePrivateCommand(ctx context.Context, bot *reposito
 		h.handleGiftCommand(ctx, bot, m)
 	} else if strings.HasPrefix(m.Text, "/gifts") {
 		h.handleGiftsCommand(ctx, bot, m)
+	} else if cmdText == "/wallet" || strings.HasPrefix(cmdText, "/wallet ") || strings.HasPrefix(cmdText, "/wallet@") {
+		walletArg := ""
+		if parts := strings.SplitN(cmdText, " ", 2); len(parts) == 2 {
+			walletArg = strings.TrimSpace(parts[1])
+		}
+		h.handleWalletCommand(ctx, bot, m, walletArg)
 	} else if strings.HasPrefix(m.Text, "/panel") || strings.HasPrefix(m.Text, "/admin") {
 		h.handleAdminPanelCommand(ctx, bot, m)
 	} else if isPrem, premArg := parsePremiumCommand(cmdText); isPrem {
@@ -1027,7 +1039,11 @@ func (h *WebhookHandler) handlePrivateCommand(ctx context.Context, bot *reposito
 		// Smart Sniffer Fallback for direct text input in private chat
 		sniff := SniffAsset(cmdText)
 		if sniff != nil {
-			h.sendPreCheckGate(ctx, bot, m.Chat.ID, m.From.ID, sniff.Type, sniff.Entity, nil, m.MessageThreadID)
+			if sniff.Type == "wallet" {
+				h.handleWalletCommand(ctx, bot, m, sniff.Entity)
+			} else {
+				h.sendPreCheckGate(ctx, bot, m.Chat.ID, m.From.ID, sniff.Type, sniff.Entity, nil, m.MessageThreadID)
+			}
 		} else {
 			// Not recognized as asset: send helpful guidance with examples
 			h.sendHelpView(ctx, bot, m.Chat.ID, m.From.ID, nil, m.MessageThreadID)

@@ -26,7 +26,7 @@ export interface GiftAutocompleteCollection {
 export interface RecentSearchItem {
 	query: string;
 	label: string;
-	type: 'username' | 'number' | 'gift' | 'collection';
+	type: 'username' | 'number' | 'gift' | 'collection' | 'wallet';
 	route: string;
 	timestamp: number;
 }

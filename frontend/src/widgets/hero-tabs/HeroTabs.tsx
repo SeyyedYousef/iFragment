@@ -81,9 +81,16 @@ export const HeroTabs: Component<HeroTabsProps> = (props) => {
 		),
 	);
 
-	const detectedType = createMemo<'username' | 'number' | 'gift' | null>(() => {
+	const detectedType = createMemo<'username' | 'number' | 'gift' | 'wallet' | null>(() => {
 		const raw = quickQuery().trim();
 		if (!raw) return null;
+		if (
+			/^(EQ|UQ|kQ|0Q)[A-Za-z0-9_-]{40,}$/i.test(raw) ||
+			/^-?\d:[0-9a-fA-F]{64}$/.test(raw) ||
+			(/\.ton$/i.test(raw) && !raw.includes(' '))
+		) {
+			return 'wallet';
+		}
 		const digits = raw.replace(/[\s\-+()]/g, '');
 		if (raw.startsWith('+888') || (digits.startsWith('888') && /^\d{7,15}$/.test(digits))) {
 			return 'number';
@@ -103,8 +110,9 @@ export const HeroTabs: Component<HeroTabsProps> = (props) => {
 	const matchingCollections = createMemo<GiftAutocompleteCollection[]>(() => {
 		const raw = quickQuery().trim();
 		if (!raw) return [];
-		// Skip collection suggestions for explicit +888 numbers or specific gift serials
-		if (detectedType() === 'number' || detectedType() === 'gift') return [];
+		// Skip collection suggestions for explicit wallets, +888 numbers, or specific gift serials
+		if (detectedType() === 'wallet' || detectedType() === 'number' || detectedType() === 'gift')
+			return [];
 		const qLower = raw.replace(/^@/, '').toLowerCase();
 		const qNorm = qLower.replace(/[^a-z0-9]/g, '');
 		if (qNorm.length < 2) return [];
@@ -153,6 +161,21 @@ export const HeroTabs: Component<HeroTabsProps> = (props) => {
 
 		setSearchFocused(false);
 		const type = detectedType();
+
+		if (type === 'wallet') {
+			const route = `/wallet?address=${encodeURIComponent(raw)}`;
+			const shortLabel = raw.length > 16 ? `${raw.slice(0, 6)}...${raw.slice(-5)}` : raw;
+			setRecentSearches(
+				saveRecentSearch({
+					query: raw,
+					label: shortLabel,
+					type: 'wallet',
+					route,
+				}),
+			);
+			navigate(route);
+			return;
+		}
 
 		if (type === 'number') {
 			const cleanDigits = raw.replace(/[^\d]/g, '');
@@ -375,19 +398,23 @@ export const HeroTabs: Component<HeroTabsProps> = (props) => {
 							<Show when={detectedType()}>
 								<span
 									class={`text-[11px] font-mono font-semibold px-2 py-0.5 rounded-[4px] shrink-0 ${
-										detectedType() === 'number'
-											? 'bg-[#5aec8c]/10 text-[#5aec8c]'
-											: detectedType() === 'gift'
-												? 'bg-[#ff9953]/10 text-[#ff9953]'
-												: 'bg-[#4db2ff]/10 text-[#4db2ff]'
+										detectedType() === 'wallet'
+											? 'bg-[#c084fc]/15 text-[#c084fc]'
+											: detectedType() === 'number'
+												? 'bg-[#5aec8c]/10 text-[#5aec8c]'
+												: detectedType() === 'gift'
+													? 'bg-[#ff9953]/10 text-[#ff9953]'
+													: 'bg-[#4db2ff]/10 text-[#4db2ff]'
 									}`}
 									dir="ltr"
 								>
-									{detectedType() === 'number'
-										? '+888'
-										: detectedType() === 'gift'
-											? 'GIFT'
-											: '@USER'}
+									{detectedType() === 'wallet'
+										? 'WALLET'
+										: detectedType() === 'number'
+											? '+888'
+											: detectedType() === 'gift'
+												? 'GIFT'
+												: '@USER'}
 								</span>
 							</Show>
 							<button

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"ifragment-backend/internal/client/telegram"
+	"ifragment-backend/internal/client/tonapi"
 	"ifragment-backend/internal/config"
 	"ifragment-backend/internal/i18n"
 	"ifragment-backend/internal/repository"
@@ -239,8 +240,23 @@ func SniffAsset(raw string) *SmartSniffResult {
 			case "/gift", "/nft":
 				forcedType = "gift"
 				trimmed = strings.TrimSpace(parts[1])
+			case "/wallet", "/xray", "/scan":
+				forcedType = "wallet"
+				trimmed = strings.TrimSpace(parts[1])
 			}
 		}
+	}
+
+	if forcedType == "wallet" && trimmed != "" {
+		return &SmartSniffResult{Type: "wallet", Entity: trimmed, Raw: raw}
+	}
+
+	// 0. Check if it's a TON Wallet Address (UQ/EQ/kQ/0Q/0:) or .ton DNS domain
+	if tonapi.IsValidTONAddress(trimmed) {
+		return &SmartSniffResult{Type: "wallet", Entity: trimmed, Raw: raw}
+	}
+	if strings.HasSuffix(strings.ToLower(trimmed), ".ton") && !strings.Contains(trimmed, " ") && len(trimmed) >= 6 {
+		return &SmartSniffResult{Type: "wallet", Entity: strings.ToLower(trimmed), Raw: raw}
 	}
 
 	if forcedType == "gift" {

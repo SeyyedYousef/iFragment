@@ -53,6 +53,7 @@ import (
 	"ifragment-backend/internal/service/raffle"
 	"ifragment-backend/internal/service/username"
 	"ifragment-backend/internal/service/username/avm"
+	"ifragment-backend/internal/service/wallet"
 	"ifragment-backend/internal/telemetry"
 )
 
@@ -520,6 +521,13 @@ func main() {
 
 	investorsHandler := handler.NewInvestorsPublicHandler(settingsRepo)
 
+	// Initialize Deep TON Wallet X-Ray Intelligence Service
+	walletIntelService := wallet.NewWalletIntelService(db, cache, tonClient, cryptoPriceService)
+	walletHandler := handler.NewWalletHandler(walletIntelService)
+	if webhookHandler != nil {
+		webhookHandler.SetWalletIntelService(walletIntelService)
+	}
+
 	// Register API and Owner routes via modular router package
 	router.RegisterAPIRoutes(r, router.Config{
 		DB:                      db,
@@ -537,6 +545,7 @@ func main() {
 		IntelCreditHandler:      intelCreditHandler,
 		InvestorsHandler:        investorsHandler,
 		GroupLeaderboardHandler: groupLeaderboardHandler,
+		WalletHandler:           walletHandler,
 	})
 
 	// Start server with graceful shutdown

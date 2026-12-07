@@ -90,6 +90,9 @@ const CraftingCalculatorPage = lazy(() =>
 const PortfolioScannerPage = lazy(() =>
 	import('@/pages/gifts/portfolio/index.js').then((m) => ({ default: m.PortfolioScannerPage })),
 );
+const WalletIntelPage = lazy(() =>
+	import('@/pages/wallet/index.js').then((m) => ({ default: m.WalletIntelPage })),
+);
 
 interface Route {
 	path: string;
@@ -180,4 +183,6 @@ export const routes: Route[] = [
 	{ path: '/gifts/valuation', Component: GiftReportPage },
 	{ path: '/gifts/crafting', Component: CraftingCalculatorPage },
 	{ path: '/gifts/portfolio', Component: PortfolioScannerPage },
+	{ path: '/wallet', Component: WalletIntelPage },
+	{ path: '/wallet/xray', Component: WalletIntelPage },
 ];
