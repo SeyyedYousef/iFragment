@@ -230,6 +230,7 @@ func TestHandlePremiumCommand_EndToEndZeroCredit(t *testing.T) {
 		Text        string
 		Caption     string
 		MediaJSON   string
+		RawBody     map[string]interface{}
 		PhotoBytes  []byte
 		Photo1Bytes []byte
 		Photo2Bytes []byte
@@ -281,6 +282,7 @@ func TestHandlePremiumCommand_EndToEndZeroCredit(t *testing.T) {
 		} else {
 			var payload map[string]interface{}
 			_ = json.NewDecoder(r.Body).Decode(&payload)
+			c.RawBody = payload
 			if txt, ok := payload["text"].(string); ok {
 				c.Text = txt
 			}
@@ -291,12 +293,12 @@ func TestHandlePremiumCommand_EndToEndZeroCredit(t *testing.T) {
 		mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
-		if method == "sendChatAction" {
+		if method == "sendChatAction" || method == "answerInlineQuery" {
 			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 			return
 		}
 		if method == "sendMediaGroup" {
-			_, _ = w.Write([]byte(`{"ok":true,"result":[{"message_id":777},{"message_id":778}]}`))
+			_, _ = w.Write([]byte(`{"ok":true,"result":[{"message_id":777,"photo":[{"file_id":"AgAC_PHOTO1_VALUATION","width":1080,"height":1080}]},{"message_id":778,"photo":[{"file_id":"AgAC_PHOTO2_WHALES","width":608,"height":1024}]}]}`))
 			return
 		}
 		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":777}}`))
@@ -416,8 +418,56 @@ func TestHandlePremiumCommand_EndToEndZeroCredit(t *testing.T) {
 			if len(albumCall.Photo2Bytes) != len(premiumWhalesProofPNG) || len(albumCall.Photo2Bytes) == 0 {
 				t.Fatalf("expected photo2 to match embedded whales proof image (%d bytes), got %d bytes", len(premiumWhalesProofPNG), len(albumCall.Photo2Bytes))
 			}
-			if !strings.Contains(albumCall.Caption, "Every rare asset has a real price") || !strings.Contains(albumCall.Caption, "@FragmentsCommunity") {
-				t.Errorf("expected new promo banner caption, got: %s", albumCall.Caption)
+			if !strings.Contains(albumCall.Caption, "really worth right now?") ||
+				!strings.Contains(albumCall.Caption, "<blockquote>") ||
+				!strings.Contains(albumCall.Caption, "@FragmentsCommunity") ||
+				!strings.Contains(albumCall.Caption, "@FragmentInvestors") {
+				t.Errorf("expected new luxury formatted promo banner caption, got: %s", albumCall.Caption)
+			}
+			if err := ValidateTelegramHTML(albumCall.Caption); err != nil {
+				t.Errorf("invalid album caption HTML: %v", err)
+			}
+
+			// Verify Promoter Inline Share Kit message was sent right after album and extract inline token
+			var inlineToken string
+			for _, c := range captured {
+				if c.Method == "sendMessage" && strings.Contains(c.Text, "@iFragmentBot p_") {
+					idx := strings.Index(c.Text, "p_")
+					if idx != -1 && idx+10 <= len(c.Text) {
+						inlineToken = c.Text[idx : idx+10]
+					}
+				}
+			}
+			if inlineToken == "" {
+				t.Fatalf("expected Promoter Inline Share Kit with p_ token, got calls: %+v", captured)
+			}
+
+			// Verify @iFragmentBot <inlineToken> returns BOTH cached HD photos with live clickable inline buttons!
+			mu.Lock()
+			calls = nil
+			mu.Unlock()
+			h.handleInlineQuery(ctx, bot, &InlineQuery{
+				ID:    "iq_test_1",
+				From:  User{ID: 777, Username: "teammate", LanguageCode: "en"},
+				Query: inlineToken,
+			})
+			mu.Lock()
+			iqCalls := append([]capturedCall(nil), calls...)
+			mu.Unlock()
+			if len(iqCalls) == 0 || iqCalls[0].Method != "answerInlineQuery" {
+				t.Fatalf("expected answerInlineQuery for %s, got: %+v", inlineToken, iqCalls)
+			}
+			resultsRaw, _ := iqCalls[0].RawBody["results"].([]interface{})
+			if len(resultsRaw) != 2 {
+				t.Fatalf("expected 2 inline cached photo cards (Valuation + Whales Proof), got %d: %+v", len(resultsRaw), resultsRaw)
+			}
+			r0 := resultsRaw[0].(map[string]interface{})
+			r1 := resultsRaw[1].(map[string]interface{})
+			if r0["photo_file_id"] != "AgAC_PHOTO1_VALUATION" || r1["photo_file_id"] != "AgAC_PHOTO2_WHALES" {
+				t.Fatalf("unexpected photo_file_ids: %v / %v", r0["photo_file_id"], r1["photo_file_id"])
+			}
+			if r0["reply_markup"] == nil || r1["reply_markup"] == nil {
+				t.Fatalf("expected live inline buttons on both inline cards")
 			}
 		})
 	}

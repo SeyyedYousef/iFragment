@@ -262,7 +262,9 @@ func (h *WebhookHandler) handlePremiumCommand(ctx context.Context, bot *reposito
 	)
 }
 
-// executePremiumDelivery performs the zero-credit valuation and delivers the 2-photo promotional banner.
+// executePremiumDelivery performs the zero-credit valuation, delivers the 2-photo promotional album
+// with world-class formatted copy, caches both photo file_ids for Inline Mode, and sends the
+// Promoter Inline Share Kit (1-tap live Inline Buttons + copyable @iFragmentBot p_<token> trigger).
 func (h *WebhookHandler) executePremiumDelivery(
 	ctx context.Context,
 	bot *repository.ManagedBot,
@@ -270,6 +272,7 @@ func (h *WebhookHandler) executePremiumDelivery(
 	m *Message,
 	senderID int64,
 	assetType, assetEntity, normLang string,
+	recipients []string,
 ) {
 	// Show "sending photo..." status in Telegram immediately
 	_ = tg.SendChatAction(ctx, m.Chat.ID, "upload_photo", m.MessageThreadID)
@@ -285,11 +288,11 @@ func (h *WebhookHandler) executePremiumDelivery(
 
 	switch assetType {
 	case "username":
-		h.deliverPremiumUsernamePhoto(ctx, tg, m, senderID, assetEntity, tonRate, botHandle, miniAppURL, normLang, cg)
+		h.deliverPremiumUsernamePhoto(ctx, tg, m, senderID, assetEntity, tonRate, botHandle, miniAppURL, normLang, cg, recipients)
 	case "number":
-		h.deliverPremiumNumberPhoto(ctx, tg, m, assetEntity, tonRate, botHandle, miniAppURL, normLang, cg)
+		h.deliverPremiumNumberPhoto(ctx, tg, m, assetEntity, tonRate, botHandle, miniAppURL, normLang, cg, recipients)
 	case "gift":
-		h.deliverPremiumGiftPhoto(ctx, tg, m, assetEntity, tonRate, botHandle, miniAppURL, normLang, cg)
+		h.deliverPremiumGiftPhoto(ctx, tg, m, assetEntity, tonRate, botHandle, miniAppURL, normLang, cg, recipients)
 	default:
 		_, _ = tg.SendMessageWithMarkup(ctx, m.Chat.ID, buildPremiumInvalidTargetText(normLang), nil, m.MessageThreadID, "HTML")
 	}
@@ -306,6 +309,7 @@ func (h *WebhookHandler) deliverPremiumUsernamePhoto(
 	miniAppURL string,
 	lang string,
 	cg *cardgen.CardGenerator,
+	recipients []string,
 ) {
 	if h.avmService == nil {
 		_, _ = tg.SendMessageWithMarkup(ctx, m.Chat.ID, buildPremiumFailureText(lang), nil, m.MessageThreadID, "HTML")
@@ -329,10 +333,30 @@ func (h *WebhookHandler) deliverPremiumUsernamePhoto(
 		return
 	}
 
-	if sendErr := sendPremiumTwoPhotoAlbum(ctx, tg, m, pngBytes, caption, markup); sendErr != nil {
+	p1ID, p2ID, sendErr := sendPremiumTwoPhotoAlbum(ctx, tg, m, pngBytes, caption, markup)
+	if sendErr != nil {
 		slog.Error("Failed to send premium username album", "username", normUser, "error", sendErr)
 		_, _ = tg.SendMessageWithMarkup(ctx, m.Chat.ID, buildPremiumFailureText(lang), nil, m.MessageThreadID, "HTML")
+		return
 	}
+
+	appURL := appendStartParam(miniAppURL, fmt.Sprintf("val_%s", normUser))
+	fragURL := fmt.Sprintf("https://fragment.com/username/%s", normUser)
+	targetHTML := fmt.Sprintf(`<a href="%s">%s</a>`, telegram.EscapeHTML(fragURL), telegram.EscapeHTML("@"+normUser))
+	fairSummary := fmt.Sprintf("~%s TON ($%s)", params.FairTON, params.FairUSD)
+	token := h.savePremiumInlineBundle(ctx, premiumInlineBundle{
+		AssetTitle:     "@" + normUser,
+		FairSummary:    fairSummary,
+		Photo1FileID:   p1ID,
+		Photo2FileID:   p2ID,
+		InlineCaption1: buildPremiumInlineValuationCaption(targetHTML, botHandle),
+		InlineCaption2: buildPremiumInlineWhalesCaption(targetHTML, botHandle),
+		Markup1:        markup,
+		Markup2:        buildPremiumWhalesActionMarkup(appURL),
+		AppURL:         appURL,
+		ExternalURL:    fragURL,
+	})
+	h.sendPremiumInlineShareKit(ctx, tg, m, token, "@"+normUser, fairSummary, botHandle, appURL, recipients, lang)
 }
 
 func (h *WebhookHandler) deliverPremiumNumberPhoto(
@@ -345,6 +369,7 @@ func (h *WebhookHandler) deliverPremiumNumberPhoto(
 	miniAppURL string,
 	lang string,
 	cg *cardgen.CardGenerator,
+	recipients []string,
 ) {
 	if h.numbersService == nil {
 		_, _ = tg.SendMessageWithMarkup(ctx, m.Chat.ID, buildPremiumFailureText(lang), nil, m.MessageThreadID, "HTML")
@@ -367,10 +392,35 @@ func (h *WebhookHandler) deliverPremiumNumberPhoto(
 		return
 	}
 
-	if sendErr := sendPremiumTwoPhotoAlbum(ctx, tg, m, pngBytes, caption, markup); sendErr != nil {
+	p1ID, p2ID, sendErr := sendPremiumTwoPhotoAlbum(ctx, tg, m, pngBytes, caption, markup)
+	if sendErr != nil {
 		slog.Error("Failed to send premium number album", "number", val.DisplayNumber, "error", sendErr)
 		_, _ = tg.SendMessageWithMarkup(ctx, m.Chat.ID, buildPremiumFailureText(lang), nil, m.MessageThreadID, "HTML")
+		return
 	}
+
+	displayNum := nonEmptyStr(val.DisplayNumber, val.Number)
+	cleanNum := strings.TrimPrefix(features.CleanNumber(displayNum), "+")
+	appURL := appendStartParam(miniAppURL, fmt.Sprintf("num_%s", cleanNum))
+	fragURL := val.FragmentDirectURL
+	if fragURL == "" {
+		fragURL = fmt.Sprintf("https://fragment.com/number/%s", cleanNum)
+	}
+	targetHTML := fmt.Sprintf(`<a href="%s">%s</a>`, telegram.EscapeHTML(fragURL), telegram.EscapeHTML(displayNum))
+	fairSummary := fmt.Sprintf("~%s TON ($%s)", params.FairTON, params.FairUSD)
+	token := h.savePremiumInlineBundle(ctx, premiumInlineBundle{
+		AssetTitle:     displayNum,
+		FairSummary:    fairSummary,
+		Photo1FileID:   p1ID,
+		Photo2FileID:   p2ID,
+		InlineCaption1: buildPremiumInlineValuationCaption(targetHTML, botHandle),
+		InlineCaption2: buildPremiumInlineWhalesCaption(targetHTML, botHandle),
+		Markup1:        markup,
+		Markup2:        buildPremiumWhalesActionMarkup(appURL),
+		AppURL:         appURL,
+		ExternalURL:    fragURL,
+	})
+	h.sendPremiumInlineShareKit(ctx, tg, m, token, displayNum, fairSummary, botHandle, appURL, recipients, lang)
 }
 
 func (h *WebhookHandler) deliverPremiumGiftPhoto(
@@ -383,6 +433,7 @@ func (h *WebhookHandler) deliverPremiumGiftPhoto(
 	miniAppURL string,
 	lang string,
 	cg *cardgen.CardGenerator,
+	recipients []string,
 ) {
 	if h.giftsService == nil {
 		_, _ = tg.SendMessageWithMarkup(ctx, m.Chat.ID, buildPremiumFailureText(lang), nil, m.MessageThreadID, "HTML")
@@ -405,22 +456,61 @@ func (h *WebhookHandler) deliverPremiumGiftPhoto(
 		return
 	}
 
-	if sendErr := sendPremiumTwoPhotoAlbum(ctx, tg, m, pngBytes, caption, markup); sendErr != nil {
+	p1ID, p2ID, sendErr := sendPremiumTwoPhotoAlbum(ctx, tg, m, pngBytes, caption, markup)
+	if sendErr != nil {
 		slog.Error("Failed to send premium gift album", "gift", giftSlug, "error", sendErr)
 		_, _ = tg.SendMessageWithMarkup(ctx, m.Chat.ID, buildPremiumFailureText(lang), nil, m.MessageThreadID, "HTML")
+		return
 	}
-}
 
-func sendPremiumTwoPhotoAlbum(ctx context.Context, tg *telegram.BotAPIClient, m *Message, cardPNG []byte, caption string, markup map[string]interface{}) error {
-	if len(premiumWhalesProofPNG) > 0 {
-		if _, err := tg.SendTwoPhotosMediaGroupBytes(ctx, m.Chat.ID, cardPNG, premiumWhalesProofPNG, caption, m.MessageThreadID); err == nil {
-			return nil
+	appURL := appendStartParam(miniAppURL, fmt.Sprintf("gift_%s", val.GiftID))
+	pascalName := telegramnft.FormatPascalName(val.ModelID)
+	tgNFTURL := fmt.Sprintf("https://t.me/nft/%s-%d", pascalName, val.SerialNumber)
+	displayGiftName := strings.TrimSpace(val.DisplayTitle)
+	if displayGiftName == "" {
+		colTitle := nonEmptyStr(val.ModelName, pascalName)
+		if val.SerialNumber > 0 {
+			displayGiftName = fmt.Sprintf("%s #%d", colTitle, val.SerialNumber)
 		} else {
-			slog.Warn("sendMediaGroup failed for /premium; falling back to single photo", "error", err)
+			displayGiftName = colTitle
 		}
 	}
-	_, err := tg.SendPhotoBytesWithMarkup(ctx, m.Chat.ID, cardPNG, caption, markup, m.MessageThreadID)
-	return err
+	targetHTML := fmt.Sprintf(`<a href="%s">%s</a>`, telegram.EscapeHTML(tgNFTURL), telegram.EscapeHTML(displayGiftName))
+	fairSummary := fmt.Sprintf("~%s TON ($%s)", params.FairTON, params.FairUSD)
+	token := h.savePremiumInlineBundle(ctx, premiumInlineBundle{
+		AssetTitle:     displayGiftName,
+		FairSummary:    fairSummary,
+		Photo1FileID:   p1ID,
+		Photo2FileID:   p2ID,
+		InlineCaption1: buildPremiumInlineValuationCaption(targetHTML, botHandle),
+		InlineCaption2: buildPremiumInlineWhalesCaption(targetHTML, botHandle),
+		Markup1:        markup,
+		Markup2:        buildPremiumWhalesActionMarkup(appURL),
+		AppURL:         appURL,
+		ExternalURL:    tgNFTURL,
+	})
+	h.sendPremiumInlineShareKit(ctx, tg, m, token, displayGiftName, fairSummary, botHandle, appURL, recipients, lang)
+}
+
+func sendPremiumTwoPhotoAlbum(ctx context.Context, tg *telegram.BotAPIClient, m *Message, cardPNG []byte, caption string, markup map[string]interface{}) (photo1FileID string, photo2FileID string, err error) {
+	if len(premiumWhalesProofPNG) > 0 {
+		if msgs, mgErr := tg.SendTwoPhotosMediaGroupBytes(ctx, m.Chat.ID, cardPNG, premiumWhalesProofPNG, caption, m.MessageThreadID); mgErr == nil {
+			if len(msgs) > 0 {
+				photo1FileID = msgs[0].BestPhotoFileID()
+			}
+			if len(msgs) > 1 {
+				photo2FileID = msgs[1].BestPhotoFileID()
+			}
+			return photo1FileID, photo2FileID, nil
+		} else {
+			slog.Warn("sendMediaGroup failed for /premium; falling back to single photo", "error", mgErr)
+		}
+	}
+	res, pErr := tg.SendPhotoBytesWithMarkup(ctx, m.Chat.ID, cardPNG, caption, markup, m.MessageThreadID)
+	if res != nil {
+		photo1FileID = res.BestPhotoFileID()
+	}
+	return photo1FileID, photo2FileID, pErr
 }
 
 func ensureNumberUSD(val *nvengine.NumberValuation, tonRate float64) {
@@ -529,9 +619,9 @@ func buildPremiumUsernamePayload(normUser string, res *avm.ValuationResult, tonR
 
 	appURL := appendStartParam(miniAppURL, fmt.Sprintf("val_%s", normUser))
 	fragURL := fmt.Sprintf("https://fragment.com/username/%s", normUser)
-	targetHTML := fmt.Sprintf("<b>%s</b>", telegram.EscapeHTML("@"+normUser))
+	targetHTML := fmt.Sprintf(`<a href="%s">%s</a>`, telegram.EscapeHTML(fragURL), telegram.EscapeHTML("@"+normUser))
 	caption := buildPremiumPromoCaption(targetHTML, botHandle)
-	markup := buildPremiumActionMarkup(appURL, fragURL, false, lang)
+	markup := buildPremiumActionMarkup("@"+normUser, appURL, fragURL, false, lang)
 	return params, caption, markup
 }
 
@@ -595,9 +685,9 @@ func buildPremiumNumberPayload(val *nvengine.NumberValuation, tonRate float64, b
 	if fragURL == "" {
 		fragURL = fmt.Sprintf("https://fragment.com/number/%s", cleanNum)
 	}
-	targetHTML := fmt.Sprintf("<b><a href=\"%s\">%s</a></b>", telegram.EscapeHTML(fragURL), telegram.EscapeHTML(displayNum))
+	targetHTML := fmt.Sprintf(`<a href="%s">%s</a>`, telegram.EscapeHTML(fragURL), telegram.EscapeHTML(displayNum))
 	caption := buildPremiumPromoCaption(targetHTML, botHandle)
-	markup := buildPremiumActionMarkup(appURL, fragURL, false, lang)
+	markup := buildPremiumActionMarkup(displayNum, appURL, fragURL, false, lang)
 	return params, caption, markup
 }
 
@@ -691,52 +781,8 @@ func buildPremiumGiftPayload(val *gvengine.GiftValuation, tonRate float64, botHa
 	}
 	targetHTML := fmt.Sprintf(`<a href="%s">%s</a>`, telegram.EscapeHTML(tgNFTURL), telegram.EscapeHTML(displayGiftName))
 	caption := buildPremiumPromoCaption(targetHTML, botHandle)
-	markup := buildPremiumActionMarkup(appURL, tgNFTURL, true, lang)
+	markup := buildPremiumActionMarkup(displayGiftName, appURL, tgNFTURL, true, lang)
 	return params, caption, markup
-}
-
-// buildPremiumPromoCaption formats the updated high-CTR promotional banner with the
-// dynamically substituted target (@username, collectible +888 number, or linked Gift title).
-func buildPremiumPromoCaption(targetHTML, botHandle string) string {
-	cleanBot := strings.TrimSpace(botHandle)
-	if cleanBot == "" {
-		cleanBot = "@iFragmentBot"
-	} else if !strings.HasPrefix(cleanBot, "@") {
-		cleanBot = "@" + cleanBot
-	}
-	escBot := telegram.EscapeHTML(cleanBot)
-
-	return fmt.Sprintf(
-		"💎 Every rare asset has a real price — including %s.\n"+
-			"Before you buy, sell, or hold any Telegram username, collectible number, or gift, see its full breakdown and true market value in seconds.\n"+
-			"🔎 Check any asset's worth: %s\n"+
-			"💬 Chat &amp; promote assets: @FragmentInvestors\n"+
-			"📢 Latest Fragment news: @FragmentsCommunity\n"+
-			"⚡️ Earn Free Credits\n"+
-			"Active in @FragmentInvestors? Chat or boost the group to unlock free %s credits.",
-		targetHTML,
-		escBot,
-		escBot,
-	)
-}
-
-func buildPremiumActionMarkup(appURL, externalURL string, isGift bool, _ string) map[string]interface{} {
-	btnExt := "🌐 View on Fragment"
-	if isGift {
-		btnExt = "🔗 View Collectible"
-	}
-
-	return map[string]interface{}{
-		"inline_keyboard": [][]map[string]interface{}{
-			{
-				{"text": "🏛 Join @FragmentInvestors", "url": "https://t.me/FragmentInvestors"},
-			},
-			{
-				{"text": "📊 Live Valuation Radar", "url": appURL},
-				{"text": btnExt, "url": externalURL},
-			},
-		},
-	}
 }
 
 func formatCompactLiquidityASCII(raw string) string {

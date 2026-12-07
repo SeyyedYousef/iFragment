@@ -481,8 +481,23 @@ func (c *BotAPIClient) SendMessage(ctx context.Context, chatID int64, text strin
 	return err
 }
 
+type PhotoSize struct {
+	FileID string `json:"file_id"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+}
+
 type MessageResult struct {
-	MessageID int `json:"message_id"`
+	MessageID int         `json:"message_id"`
+	Photo     []PhotoSize `json:"photo,omitempty"`
+}
+
+// BestPhotoFileID returns the highest-resolution Telegram file_id attached to this message, if any.
+func (m MessageResult) BestPhotoFileID() string {
+	if len(m.Photo) == 0 {
+		return ""
+	}
+	return m.Photo[len(m.Photo)-1].FileID
 }
 
 func (c *BotAPIClient) SendMessageWithResult(ctx context.Context, chatID int64, text string, replyToID *int, threadID *int, parseMode ...string) (*MessageResult, error) {

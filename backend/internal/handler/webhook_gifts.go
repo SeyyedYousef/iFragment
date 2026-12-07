@@ -384,6 +384,9 @@ func (h *WebhookHandler) handleInlineQuery(ctx context.Context, bot *repository.
 	}
 
 	query := strings.TrimSpace(iq.Query)
+	if h.handlePremiumInlineQuery(ctx, bot, tg, iq, query) {
+		return
+	}
 	miniAppURL := h.getMiniAppURL(bot)
 	lang := normalizeLang(iq.From.LanguageCode)
 	if h.db != nil && iq.From.ID > 0 {

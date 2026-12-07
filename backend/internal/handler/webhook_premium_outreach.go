@@ -613,11 +613,11 @@ func (h *WebhookHandler) handlePremiumRecipientStep(ctx context.Context, bot *re
 		return true
 	}
 
-	// Case B: At least 1 fresh recipient -> log all fresh recipients globally, show status report, AND deliver the 2-photo promo banner!
+	// Case B: At least 1 fresh recipient -> log all fresh recipients globally, show status report, AND deliver the 2-photo promo banner + Inline Share Kit!
 	h.recordOutreachSent(ctx, freshList, senderID, senderUsername, st.AssetType, st.AssetEntity)
 	_, _ = tg.SendMessageWithMarkup(ctx, m.Chat.ID, report, nil, m.MessageThreadID, "HTML")
 
-	h.executePremiumDelivery(ctx, bot, tg, m, senderID, st.AssetType, st.AssetEntity, lang)
+	h.executePremiumDelivery(ctx, bot, tg, m, senderID, st.AssetType, st.AssetEntity, lang, freshList)
 	return true
 }
 
@@ -689,7 +689,7 @@ func (h *WebhookHandler) handlePremiumCallback(ctx context.Context, bot *reposit
 			return true
 		}
 		h.clearPremiumPendingState(ctx, chatID, cq.From.ID)
-		h.executePremiumDelivery(ctx, bot, tg, syntheticMsg, cq.From.ID, st.AssetType, st.AssetEntity, lang)
+		h.executePremiumDelivery(ctx, bot, tg, syntheticMsg, cq.From.ID, st.AssetType, st.AssetEntity, lang, nil)
 		return true
 	}
 
@@ -705,7 +705,7 @@ func (h *WebhookHandler) handlePremiumCallback(ctx context.Context, bot *reposit
 			return true
 		}
 		h.recordOutreachSent(ctx, payload.Recipients, cq.From.ID, cq.From.Username, payload.AssetType, payload.AssetEntity)
-		h.executePremiumDelivery(ctx, bot, tg, syntheticMsg, cq.From.ID, payload.AssetType, payload.AssetEntity, lang)
+		h.executePremiumDelivery(ctx, bot, tg, syntheticMsg, cq.From.ID, payload.AssetType, payload.AssetEntity, lang, payload.Recipients)
 		return true
 	}
 
