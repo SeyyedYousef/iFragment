@@ -208,8 +208,8 @@ func TestPremiumPayloadsAndCards(t *testing.T) {
 			if err := ValidateTelegramHTML(caption); err != nil {
 				t.Fatalf("invalid caption HTML: %v", err)
 			}
-			if !strings.Contains(caption, "https://t.me/nft/PlushPepe-42") || !strings.Contains(caption, "@FragmentInvestors") {
-				t.Errorf("gift caption missing expected gift link or @FragmentInvestors: %s", caption)
+			if !strings.Contains(caption, "https://t.me/nft/PlushPepe-42") || !strings.Contains(caption, "Plush Pepe #42") || !strings.Contains(caption, "@FragmentInvestors") || !strings.Contains(caption, "@FragmentsCommunity") {
+				t.Errorf("gift caption missing expected gift hyperlink or community handles: %s", caption)
 			}
 			pngBytes, err := cg.GeneratePremiumPromoCard(params)
 			if err != nil {
@@ -324,13 +324,19 @@ func TestHandlePremiumCommand_EndToEndZeroCredit(t *testing.T) {
 
 	ctx := context.Background()
 
+	// Reset in-memory outreach tracker before end-to-end test
+	premiumOutreachMemMu.Lock()
+	premiumOutreachMem = make(map[string][]PremiumOutreachRecord)
+	premiumOutreachMemMu.Unlock()
+
 	tests := []struct {
-		name string
-		text string
+		name      string
+		text      string
+		recipient string
 	}{
-		{"Username", "/premium @durov"},
-		{"GiftLink_NotHijackedByPrecheckGate", "/premium https://t.me/nft/PlushPepe-42"},
-		{"CollectibleNumber", "/premium +888 8888 8888"},
+		{"Username", "/premium @durov", "@lead_user_1"},
+		{"GiftLink_NotHijackedByPrecheckGate", "/premium https://t.me/nft/PlushPepe-42", "@lead_user_2"},
+		{"CollectibleNumber", "/premium +888 8888 8888", "@lead_user_3"},
 	}
 
 	for _, tc := range tests {
@@ -339,10 +345,12 @@ func TestHandlePremiumCommand_EndToEndZeroCredit(t *testing.T) {
 			calls = nil
 			mu.Unlock()
 
-			msg := &Message{
+			// Step 1: Send /premium <asset>
+			msg1 := &Message{
 				MessageID: 101,
 				From: &User{
 					ID:           99887766, // arbitrary non-owner ad account!
+					Username:     "promoter_one",
 					FirstName:    "AdAccount",
 					LanguageCode: "fa",
 				},
@@ -353,17 +361,38 @@ func TestHandlePremiumCommand_EndToEndZeroCredit(t *testing.T) {
 				Text: tc.text,
 			}
 
-			h.handleRegularMessageUpdate(ctx, bot, msg, false)
+			h.handleRegularMessageUpdate(ctx, bot, msg1, false)
+
+			mu.Lock()
+			step1Calls := append([]capturedCall(nil), calls...)
+			calls = nil
+			mu.Unlock()
+
+			if len(step1Calls) == 0 || !strings.Contains(step1Calls[0].Text, "مرحله ۲") {
+				t.Fatalf("Step 1 expected recipient prompt for %q, got calls: %+v", tc.text, step1Calls)
+			}
+
+			// Step 2: Send target recipient username
+			msg2 := &Message{
+				MessageID: 102,
+				From:      msg1.From,
+				Chat:      msg1.Chat,
+				Text:      tc.recipient,
+			}
+			h.handleRegularMessageUpdate(ctx, bot, msg2, false)
 
 			mu.Lock()
 			captured := append([]capturedCall(nil), calls...)
 			mu.Unlock()
 
+			var statusFound bool
 			var albumCall *capturedCall
 			for i := range captured {
+				if strings.Contains(captured[i].Text, "ارسال نشده بود") {
+					statusFound = true
+				}
 				if captured[i].Method == "sendMediaGroup" && len(captured[i].Photo1Bytes) > 0 && len(captured[i].Photo2Bytes) > 0 {
 					albumCall = &captured[i]
-					break
 				}
 				// Ensure the precheck gate text was NEVER sent!
 				if strings.Contains(captured[i].Text, "تحلیل اولیه") || strings.Contains(captured[i].Text, "unlock:") {
@@ -371,6 +400,9 @@ func TestHandlePremiumCommand_EndToEndZeroCredit(t *testing.T) {
 				}
 			}
 
+			if !statusFound {
+				t.Errorf("expected fresh recipient status report for %s, got calls: %+v", tc.recipient, captured)
+			}
 			if albumCall == nil {
 				t.Fatalf("expected sendMediaGroup with 2 photos for %q, got calls: %+v", tc.text, captured)
 			}
@@ -384,11 +416,104 @@ func TestHandlePremiumCommand_EndToEndZeroCredit(t *testing.T) {
 			if len(albumCall.Photo2Bytes) != len(premiumWhalesProofPNG) || len(albumCall.Photo2Bytes) == 0 {
 				t.Fatalf("expected photo2 to match embedded whales proof image (%d bytes), got %d bytes", len(premiumWhalesProofPNG), len(albumCall.Photo2Bytes))
 			}
-			if albumCall.Caption == "" {
-				t.Errorf("expected non-empty album caption")
+			if !strings.Contains(albumCall.Caption, "Every rare asset has a real price") || !strings.Contains(albumCall.Caption, "@FragmentsCommunity") {
+				t.Errorf("expected new promo banner caption, got: %s", albumCall.Caption)
 			}
 		})
 	}
+
+	// Cross-account duplicate detection: a SECOND promoter tries to message @lead_user_1 again!
+	t.Run("CrossAccountDuplicateBlocked", func(t *testing.T) {
+		mu.Lock()
+		calls = nil
+		mu.Unlock()
+
+		promoter2 := &User{ID: 77665544, Username: "promoter_two", FirstName: "Teammate", LanguageCode: "fa"}
+		chat2 := &Chat{ID: 77665544, Type: "private"}
+
+		h.handleRegularMessageUpdate(ctx, bot, &Message{MessageID: 201, From: promoter2, Chat: chat2, Text: "/premium @durov"}, false)
+		mu.Lock()
+		calls = nil
+		mu.Unlock()
+
+		h.handleRegularMessageUpdate(ctx, bot, &Message{MessageID: 202, From: promoter2, Chat: chat2, Text: "@lead_user_1"}, false)
+
+		mu.Lock()
+		captured := append([]capturedCall(nil), calls...)
+		mu.Unlock()
+
+		var dupWarn bool
+		for _, c := range captured {
+			if strings.Contains(c.Text, "قبلاً ارسال شده") && strings.Contains(c.Text, "@promoter_one") {
+				dupWarn = true
+			}
+			if c.Method == "sendMediaGroup" {
+				t.Fatalf("banner should NOT auto-send when ALL recipients are duplicates")
+			}
+		}
+		if !dupWarn {
+			t.Fatalf("expected duplicate warning mentioning @promoter_one, got: %+v", captured)
+		}
+	})
+
+	// Multi-recipient mixed list: 1 already-sent + 2 fresh -> reports each person AND sends banner!
+	t.Run("MultiRecipientMixedBatch", func(t *testing.T) {
+		mu.Lock()
+		calls = nil
+		mu.Unlock()
+
+		promoter2 := &User{ID: 77665544, Username: "promoter_two", FirstName: "Teammate", LanguageCode: "fa"}
+		chat2 := &Chat{ID: 77665544, Type: "private"}
+
+		h.handleRegularMessageUpdate(ctx, bot, &Message{MessageID: 210, From: promoter2, Chat: chat2, Text: "/premium https://t.me/nft/PlushPepe-42"}, false)
+		mu.Lock()
+		calls = nil
+		mu.Unlock()
+
+		h.handleRegularMessageUpdate(ctx, bot, &Message{MessageID: 211, From: promoter2, Chat: chat2, Text: "@lead_user_1 @fresh_whale_a @fresh_whale_b"}, false)
+
+		mu.Lock()
+		captured := append([]capturedCall(nil), calls...)
+		mu.Unlock()
+
+		var sawReport, sawAlbum bool
+		for _, c := range captured {
+			if strings.Contains(c.Text, "@lead_user_1") && strings.Contains(c.Text, "قبلاً ارسال شده") &&
+				strings.Contains(c.Text, "@fresh_whale_a") && strings.Contains(c.Text, "@fresh_whale_b") &&
+				strings.Contains(c.Text, "2 جدید") {
+				sawReport = true
+			}
+			if c.Method == "sendMediaGroup" {
+				sawAlbum = true
+			}
+		}
+		if !sawReport || !sawAlbum {
+			t.Fatalf("expected mixed batch per-person report + album, sawReport=%v sawAlbum=%v calls=%+v", sawReport, sawAlbum, captured)
+		}
+	})
+
+	// Quick lookup command: /premium check @lead_user_1 @never_messaged
+	t.Run("QuickCheckCommand", func(t *testing.T) {
+		mu.Lock()
+		calls = nil
+		mu.Unlock()
+
+		msg := &Message{
+			MessageID: 300,
+			From:      &User{ID: 99887766, Username: "promoter_one", LanguageCode: "fa"},
+			Chat:      &Chat{ID: 99887766, Type: "private"},
+			Text:      "/premium check @lead_user_1 @never_messaged",
+		}
+		h.handleRegularMessageUpdate(ctx, bot, msg, false)
+
+		mu.Lock()
+		captured := append([]capturedCall(nil), calls...)
+		mu.Unlock()
+
+		if len(captured) == 0 || !strings.Contains(captured[0].Text, "@lead_user_1") || !strings.Contains(captured[0].Text, "@never_messaged") {
+			t.Fatalf("expected quick check report, got: %+v", captured)
+		}
+	})
 
 	// Empty and invalid /premium commands should return helpful guidance without paywall
 	for _, tc := range []struct {

@@ -172,8 +172,10 @@ func (h *WebhookHandler) resolveMessageLang(ctx context.Context, m *Message) str
 	return i18n.DetectLanguage(rawLang)
 }
 
-// handlePremiumCommand performs an instant, zero-credit valuation and sends a high-resolution
-// promo valuation card photo directly without any paywall gate or credit deduction.
+// handlePremiumCommand initiates the 2-step promotional workflow:
+// Step 1: /premium <asset> -> validates the asset and asks for the target recipient @username(s)
+// Step 2: promoter replies with @recipient(s) -> checks global duplicate outreach DB & delivers 2-photo banner.
+// Also supports: /premium check @user1 @user2 (instant duplicate status lookup without banner).
 func (h *WebhookHandler) handlePremiumCommand(ctx context.Context, bot *repository.ManagedBot, m *Message, arg string) {
 	if m == nil || m.Chat == nil {
 		return
@@ -193,31 +195,82 @@ func (h *WebhookHandler) handlePremiumCommand(ctx context.Context, bot *reposito
 	lang := h.resolveMessageLang(ctx, m)
 	normLang := normalizeLang(lang)
 
-	if strings.TrimSpace(arg) == "" {
+	trimmedArg := strings.TrimSpace(arg)
+	if trimmedArg == "" {
 		_, _ = tg.SendMessageWithMarkup(ctx, m.Chat.ID, buildPremiumUsageText(normLang), nil, m.MessageThreadID, "HTML")
 		return
 	}
 
-	target := parsePremiumTarget(arg)
+	// Quick outreach status lookup: /premium check @user1 @user2
+	lowerArg := strings.ToLower(trimmedArg)
+	if lowerArg == "check" || strings.HasPrefix(lowerArg, "check ") {
+		checkNames := strings.TrimSpace(trimmedArg[len("check"):])
+		h.handlePremiumCheckCommand(ctx, tg, m, checkNames, normLang)
+		return
+	}
+
+	target := parsePremiumTarget(trimmedArg)
 	if target == nil {
 		_, _ = tg.SendMessageWithMarkup(ctx, m.Chat.ID, buildPremiumInvalidTargetText(normLang), nil, m.MessageThreadID, "HTML")
 		return
 	}
 
-	// Pre-validate gift identifier before invoking valuation
-	if target.Type == "gift" {
+	assetLabel := target.Entity
+	switch target.Type {
+	case "username":
+		assetLabel = "@" + strings.TrimPrefix(target.Entity, "@")
+	case "number":
+		assetLabel = features.FormatDisplayNumber(target.Entity)
+	case "gift":
 		ref, err := gvengine.NormalizeGiftIdentifier(target.Entity)
 		if err != nil {
 			_, _ = tg.SendMessageWithMarkup(ctx, m.Chat.ID, buildPremiumGiftNotFoundText(normLang), nil, m.MessageThreadID, "HTML")
 			return
 		}
-		if _, ok := traits.ResolveCollection(ref.ModelID); !ok {
+		colMeta, ok := traits.ResolveCollection(ref.ModelID)
+		if !ok {
 			_, _ = tg.SendMessageWithMarkup(ctx, m.Chat.ID, buildPremiumGiftNotFoundText(normLang), nil, m.MessageThreadID, "HTML")
 			return
 		}
 		target.Entity = ref.GiftID
+		if colMeta.Name != "" && ref.SerialNumber > 0 {
+			assetLabel = fmt.Sprintf("%s #%d", colMeta.Name, ref.SerialNumber)
+		} else {
+			assetLabel = ref.GiftID
+		}
+	default:
+		_, _ = tg.SendMessageWithMarkup(ctx, m.Chat.ID, buildPremiumInvalidTargetText(normLang), nil, m.MessageThreadID, "HTML")
+		return
 	}
 
+	// Save Step 1 -> Step 2 state and ask promoter for target recipient username(s)
+	h.setPremiumPendingState(ctx, m.Chat.ID, senderID, premiumPendingState{
+		AssetType:   target.Type,
+		AssetEntity: target.Entity,
+		AssetLabel:  assetLabel,
+		AssetRaw:    trimmedArg,
+		CreatedAt:   time.Now().UTC(),
+	})
+
+	_, _ = tg.SendMessageWithMarkup(
+		ctx,
+		m.Chat.ID,
+		buildPremiumStep2Prompt(assetLabel, normLang),
+		buildPremiumStep2Markup(normLang),
+		m.MessageThreadID,
+		"HTML",
+	)
+}
+
+// executePremiumDelivery performs the zero-credit valuation and delivers the 2-photo promotional banner.
+func (h *WebhookHandler) executePremiumDelivery(
+	ctx context.Context,
+	bot *repository.ManagedBot,
+	tg *telegram.BotAPIClient,
+	m *Message,
+	senderID int64,
+	assetType, assetEntity, normLang string,
+) {
 	// Show "sending photo..." status in Telegram immediately
 	_ = tg.SendChatAction(ctx, m.Chat.ID, "upload_photo", m.MessageThreadID)
 
@@ -230,13 +283,13 @@ func (h *WebhookHandler) handlePremiumCommand(ctx context.Context, bot *reposito
 		cg = cardgen.GetGenerator()
 	}
 
-	switch target.Type {
+	switch assetType {
 	case "username":
-		h.deliverPremiumUsernamePhoto(ctx, tg, m, senderID, target.Entity, tonRate, botHandle, miniAppURL, normLang, cg)
+		h.deliverPremiumUsernamePhoto(ctx, tg, m, senderID, assetEntity, tonRate, botHandle, miniAppURL, normLang, cg)
 	case "number":
-		h.deliverPremiumNumberPhoto(ctx, tg, m, target.Entity, tonRate, botHandle, miniAppURL, normLang, cg)
+		h.deliverPremiumNumberPhoto(ctx, tg, m, assetEntity, tonRate, botHandle, miniAppURL, normLang, cg)
 	case "gift":
-		h.deliverPremiumGiftPhoto(ctx, tg, m, target.Entity, tonRate, botHandle, miniAppURL, normLang, cg)
+		h.deliverPremiumGiftPhoto(ctx, tg, m, assetEntity, tonRate, botHandle, miniAppURL, normLang, cg)
 	default:
 		_, _ = tg.SendMessageWithMarkup(ctx, m.Chat.ID, buildPremiumInvalidTargetText(normLang), nil, m.MessageThreadID, "HTML")
 	}
@@ -624,30 +677,45 @@ func buildPremiumGiftPayload(val *gvengine.GiftValuation, tonRate float64, botHa
 	appURL := appendStartParam(miniAppURL, fmt.Sprintf("gift_%s", val.GiftID))
 	pascalName := telegramnft.FormatPascalName(val.ModelID)
 	tgNFTURL := fmt.Sprintf("https://t.me/nft/%s-%d", pascalName, val.SerialNumber)
-	targetHTML := fmt.Sprintf("<b>%s</b>", telegram.EscapeHTML(tgNFTURL))
+	displayGiftName := strings.TrimSpace(val.DisplayTitle)
+	if displayGiftName == "" {
+		colTitle := strings.TrimSpace(val.ModelName)
+		if colTitle == "" {
+			colTitle = pascalName
+		}
+		if val.SerialNumber > 0 {
+			displayGiftName = fmt.Sprintf("%s #%d", colTitle, val.SerialNumber)
+		} else {
+			displayGiftName = colTitle
+		}
+	}
+	targetHTML := fmt.Sprintf(`<a href="%s">%s</a>`, telegram.EscapeHTML(tgNFTURL), telegram.EscapeHTML(displayGiftName))
 	caption := buildPremiumPromoCaption(targetHTML, botHandle)
 	markup := buildPremiumActionMarkup(appURL, tgNFTURL, true, lang)
 	return params, caption, markup
 }
 
-// buildPremiumPromoCaption formats the high-CTR Inner Circle promotional caption with the
-// dynamically substituted target (@username, collectible +888 number, or t.me/nft/... gift link).
+// buildPremiumPromoCaption formats the updated high-CTR promotional banner with the
+// dynamically substituted target (@username, collectible +888 number, or linked Gift title).
 func buildPremiumPromoCaption(targetHTML, botHandle string) string {
 	cleanBot := strings.TrimSpace(botHandle)
 	if cleanBot == "" {
-		cleanBot = "@iFragmentbot"
+		cleanBot = "@iFragmentBot"
 	} else if !strings.HasPrefix(cleanBot, "@") {
 		cleanBot = "@" + cleanBot
 	}
 	escBot := telegram.EscapeHTML(cleanBot)
 
 	return fmt.Sprintf(
-		"💎 The true anatomy and market worth of %s aren’t meant for ordinary buyers.\n\n"+
-			"Inside @FragmentInvestors, you deal directly with the 1%% who actually price, collect, and move rare Telegram assets. "+
-			"Don’t take our word for it — <b>step inside and check the admin list</b> to see which heavy-hitting whales and serious collectors run the room.\n\n"+
-			"🏛 <b>Enter the Inner Circle:</b> @FragmentInvestors\n\n"+
-			"<blockquote>📊 <i>Analytical poster gifted by %s — chat or boost the group to earn free credits and keep the live Fragment pricing radar right in your hands.</i></blockquote>",
+		"💎 Every rare asset has a real price — including %s.\n"+
+			"Before you buy, sell, or hold any Telegram username, collectible number, or gift, see its full breakdown and true market value in seconds.\n"+
+			"🔎 Check any asset's worth: %s\n"+
+			"💬 Chat &amp; promote assets: @FragmentInvestors\n"+
+			"📢 Latest Fragment news: @FragmentsCommunity\n"+
+			"⚡️ Earn Free Credits\n"+
+			"Active in @FragmentInvestors? Chat or boost the group to unlock free %s credits.",
 		targetHTML,
+		escBot,
 		escBot,
 	)
 }
@@ -742,29 +810,38 @@ func nonEmptyStr(s, def string) string {
 func buildPremiumUsageText(lang string) string {
 	switch normalizeLang(lang) {
 	case "fa":
-		return "💎 <b>تولید تصویر کارشناسی پرمیوم</b>\n\n" +
-			"لطفاً یکی از موارد زیر را پس از دستور ارسال کنید:\n" +
+		return "💎 <b>تولید بنر تبلیغاتی دو مرحله‌ای + کنترل ارسال تکراری</b>\n\n" +
+			"<b>مرحله ۱:</b> دارایی را با دستور <code>/premium</code> بفرستید:\n" +
 			"• <code>/premium @username</code>\n" +
-			"• <code>/premium https://t.me/nft/PlushPepe-42</code>\n" +
-			"• <code>/premium +888 8888 8888</code>"
+			"• <code>/premium https://t.me/nft/PreciousPeach-1486</code>\n" +
+			"• <code>/premium +888 8888 8888</code>\n\n" +
+			"<b>مرحله ۲:</b> نام کاربری گیرنده (یا چند نام کاربری) را ارسال کنید تا ربات وضعیت ارسال قبلی را بررسی کند و بنر را بسازد.\n\n" +
+			"🔎 <b>استعلام سریع بدون ساخت بنر:</b>\n" +
+			"<code>/premium check @user1 @user2</code>"
 	case "ru":
-		return "💎 <b>Мгновенная генерация карточки оценки</b>\n\n" +
-			"Отправьте актив после команды:\n" +
+		return "💎 <b>Двухшаговый генератор баннеров + проверка дублей</b>\n\n" +
+			"<b>Шаг 1:</b> Отправьте актив:\n" +
 			"• <code>/premium @username</code>\n" +
-			"• <code>/premium https://t.me/nft/PlushPepe-42</code>\n" +
-			"• <code>/premium +888 8888 8888</code>"
+			"• <code>/premium https://t.me/nft/PreciousPeach-1486</code>\n" +
+			"• <code>/premium +888 8888 8888</code>\n\n" +
+			"<b>Шаг 2:</b> Отправьте @username получателя.\n" +
+			"🔎 Проверка базы: <code>/premium check @user1 @user2</code>"
 	case "zh":
-		return "💎 <b>免费生成专业资产估值卡</b>\n\n" +
-			"请在指令后输入要评估的资产：\n" +
+		return "💎 <b>两步推广海报生成器 + 防重复发送检测</b>\n\n" +
+			"<b>第 1 步：</b>发送资产：\n" +
 			"• <code>/premium @username</code>\n" +
-			"• <code>/premium https://t.me/nft/PlushPepe-42</code>\n" +
-			"• <code>/premium +888 8888 8888</code>"
+			"• <code>/premium https://t.me/nft/PreciousPeach-1486</code>\n" +
+			"• <code>/premium +888 8888 8888</code>\n\n" +
+			"<b>第 2 步：</b>发送接收人 @用户名。\n" +
+			"🔎 仅查询记录：<code>/premium check @user1 @user2</code>"
 	default:
-		return "💎 <b>Instant Valuation Card Generator</b>\n\n" +
-			"Provide an asset after the command:\n" +
+		return "💎 <b>2-Step Promo Banner + Duplicate Outreach Tracker</b>\n\n" +
+			"<b>Step 1:</b> Send an asset:\n" +
 			"• <code>/premium @username</code>\n" +
-			"• <code>/premium https://t.me/nft/PlushPepe-42</code>\n" +
-			"• <code>/premium +888 8888 8888</code>"
+			"• <code>/premium https://t.me/nft/PreciousPeach-1486</code>\n" +
+			"• <code>/premium +888 8888 8888</code>\n\n" +
+			"<b>Step 2:</b> Reply with target recipient @username(s) to check if already contacted.\n\n" +
+			"🔎 Quick check only: <code>/premium check @user1 @user2</code>"
 	}
 }
 

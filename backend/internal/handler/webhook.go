@@ -767,6 +767,11 @@ func (h *WebhookHandler) handleRegularMessageUpdate(ctx context.Context, bot *re
 		}
 	}
 
+	// 2a. Intercept Step 2 reply for an active /premium recipient-tracking session
+	if h.handlePremiumRecipientStep(ctx, bot, msg, raw) {
+		return
+	}
+
 	// 2b. If message contains a Gift link, sniff & analyze automatically (only in private chat or when bot is explicitly mentioned in groups)
 	if giftLinkRegex.MatchString(raw) {
 		isGroup := msg.Chat.Type == "group" || msg.Chat.Type == "supergroup"
@@ -1121,6 +1126,11 @@ func (h *WebhookHandler) handleCallbackQuery(ctx context.Context, bot *repositor
 		threadID = cq.Message.MessageThreadID
 	} else {
 		chatID = cq.From.ID
+	}
+
+	// 0. /premium 2-step outreach callbacks (prem_cancel, prem_skip, prem_force:...)
+	if h.handlePremiumCallback(ctx, bot, cq) {
+		return
 	}
 
 	// 1. Navigation callbacks
