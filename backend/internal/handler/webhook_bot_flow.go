@@ -488,8 +488,10 @@ func (h *WebhookHandler) sendProfileView(ctx context.Context, bot *repository.Ma
 	if h.intelCreditService == nil && h.db != nil {
 		h.intelCreditService = intelcredit.NewIntelCreditService(h.db)
 	}
+	var balObj *repository.IntelCreditBalance
 	if h.intelCreditService != nil {
 		if bal, err := h.intelCreditService.GetBalance(ctx, userID); err == nil && bal != nil {
+			balObj = bal
 			intelCredits = bal.Balance
 		}
 	}
@@ -501,6 +503,17 @@ func (h *WebhookHandler) sendProfileView(ctx context.Context, bot *repository.Ma
 	refLink := fmt.Sprintf("https://t.me/%s?start=ref_%d", botUsername, userID)
 
 	text := h.renderProfileText(ctx, lang, firstName, userID, level, globalRank, intelCredits, refLink)
+	if balObj != nil && balObj.NextExpiry != nil && balObj.Balance > 0 {
+		expAmt := balObj.NextExpiryAmount
+		if expAmt <= 0 {
+			expAmt = balObj.Balance
+		}
+		text += "\n\n" + i18n.T(lang, "bot_credits.next_expiry_line", map[string]interface{}{
+			"amount":    expAmt,
+			"countdown": formatCountdownHuman(time.Until(*balObj.NextExpiry), lang),
+			"date":      balObj.NextExpiry.UTC().Format("2006-01-02 15:04 UTC"),
+		})
+	}
 
 	var btnFreeCredits, btnLeaderboard, btnStars, btnLang, btnBack string
 	switch lang {
@@ -554,12 +567,22 @@ func (h *WebhookHandler) sendProfileView(ctx context.Context, bot *repository.Ma
 			},
 			{
 				{
+					"text":          i18n.T(lang, "credit_expiry.btn_view_credits"),
+					"callback_data": "nav:credits",
+				},
+				{
+					"text":          i18n.T(lang, "bot_credits.btn_alerts"),
+					"callback_data": "nav:notifications",
+				},
+			},
+			{
+				{
 					"text":          btnStars,
 					"callback_data": "buy_credits:profile",
 				},
 				{
-					"text": btnLeaderboard,
-					"url":  miniAppLeaderboardURL,
+					"text":          btnLeaderboard,
+					"callback_data": "nav:leaderboard",
 				},
 			},
 			{
@@ -575,6 +598,7 @@ func (h *WebhookHandler) sendProfileView(ctx context.Context, bot *repository.Ma
 		},
 	}
 
+	_ = miniAppLeaderboardURL
 	h.sendOrEditMessage(ctx, tg, chatID, messageID, text, markup, threadID)
 }
 

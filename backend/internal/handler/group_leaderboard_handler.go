@@ -16,7 +16,8 @@ func NewGroupLeaderboardHandler(service *service.GroupLeaderboardService) *Group
 	return &GroupLeaderboardHandler{service: service}
 }
 
-// GetLeaderboard returns the Top 100 leaderboard for either messages or boosts
+// GetLeaderboard returns the Top 100 leaderboard for either messages or boosts,
+// supporting monthly resets and full historical browsing via ?month=YYYY-MM|previous|all.
 func (h *GroupLeaderboardHandler) GetLeaderboard(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	currentUserID, _ := middleware.GetUserID(ctx) // 0 if unauthenticated
@@ -33,6 +34,11 @@ func (h *GroupLeaderboardHandler) GetLeaderboard(w http.ResponseWriter, r *http.
 		rankType = "messages"
 	}
 
+	monthParam := r.URL.Query().Get("month")
+	if monthParam == "" {
+		monthParam = r.URL.Query().Get("period") // backwards-compatible alias
+	}
+
 	limit := 100
 	if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
 		if l, err := strconv.Atoi(limitStr); err == nil && l > 0 && l <= 100 {
@@ -40,7 +46,7 @@ func (h *GroupLeaderboardHandler) GetLeaderboard(w http.ResponseWriter, r *http.
 		}
 	}
 
-	res, err := h.service.GetLeaderboard(ctx, rankType, limit, currentUserID)
+	res, err := h.service.GetLeaderboard(ctx, rankType, monthParam, limit, currentUserID)
 	if err != nil {
 		RespondError(w, r, http.StatusInternalServerError, "failed to get leaderboard", err)
 		return
@@ -48,4 +54,17 @@ func (h *GroupLeaderboardHandler) GetLeaderboard(w http.ResponseWriter, r *http.
 
 	w.Header().Set("Cache-Control", "public, max-age=15, stale-while-revalidate=30")
 	RespondJSON(w, http.StatusOK, res)
+}
+
+// GetSeasons returns all monthly leaderboard seasons (current active + all archived months with champions).
+func (h *GroupLeaderboardHandler) GetSeasons(w http.ResponseWriter, r *http.Request) {
+	seasons, err := h.service.GetAvailableSeasons(r.Context())
+	if err != nil {
+		RespondError(w, r, http.StatusInternalServerError, "failed to load leaderboard seasons", err)
+		return
+	}
+	w.Header().Set("Cache-Control", "public, max-age=60, stale-while-revalidate=120")
+	RespondJSON(w, http.StatusOK, map[string]interface{}{
+		"seasons": seasons,
+	})
 }

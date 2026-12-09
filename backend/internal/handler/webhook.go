@@ -67,6 +67,7 @@ type WebhookHandler struct {
 	templateRepo        *repository.BotTemplateRepo
 	groupLeaderboardSvc *service.GroupLeaderboardService
 	walletIntelService  *wallet.WalletIntelService
+	notificationRepo    *repository.NotificationRepo
 	botClients          sync.Map // map[string]*telegram.BotAPIClient keyed by bot token
 }
 
@@ -145,6 +146,10 @@ func (h *WebhookHandler) SetPremiumGroupService(s *raffle.PremiumGroupService) {
 
 func (h *WebhookHandler) SetGroupLeaderboardService(s *service.GroupLeaderboardService) {
 	h.groupLeaderboardSvc = s
+}
+
+func (h *WebhookHandler) SetNotificationRepo(r *repository.NotificationRepo) {
+	h.notificationRepo = r
 }
 
 func NewWebhookHandler(db *repository.Database, cache *repository.Cache, botRepo *repository.BotRepo, premiumGroupSvc ...*raffle.PremiumGroupService) *WebhookHandler {
@@ -960,6 +965,19 @@ func (h *WebhookHandler) handlePrivateCommand(ctx context.Context, bot *reposito
 		h.sendMainMenu(ctx, bot, m.Chat.ID, m.From.ID, firstName, nil, m.MessageThreadID)
 	} else if cmdText == "/profile" || strings.HasPrefix(cmdText, "/profile ") || strings.HasPrefix(cmdText, "/profile@") {
 		h.sendProfileView(ctx, bot, m.Chat.ID, m.From.ID, nil, m.MessageThreadID)
+	} else if cmdText == "/credits" || strings.HasPrefix(cmdText, "/credits ") || strings.HasPrefix(cmdText, "/credits@") ||
+		cmdText == "/balance" || strings.HasPrefix(cmdText, "/balance ") || strings.HasPrefix(cmdText, "/balance@") {
+		h.sendCreditsVaultView(ctx, bot, m.Chat.ID, m.From.ID, nil, m.MessageThreadID)
+	} else if cmdText == "/leaderboard" || strings.HasPrefix(cmdText, "/leaderboard ") || strings.HasPrefix(cmdText, "/leaderboard@") ||
+		cmdText == "/top" || strings.HasPrefix(cmdText, "/top ") || strings.HasPrefix(cmdText, "/top@") {
+		monthArg := ""
+		if parts := strings.SplitN(cmdText, " ", 2); len(parts) == 2 {
+			monthArg = strings.TrimSpace(parts[1])
+		}
+		h.sendMonthlyLeaderboardView(ctx, bot, m.Chat.ID, m.From.ID, "messages", monthArg, nil, m.MessageThreadID)
+	} else if cmdText == "/notifications" || strings.HasPrefix(cmdText, "/notifications ") || strings.HasPrefix(cmdText, "/notifications@") ||
+		cmdText == "/alerts" || strings.HasPrefix(cmdText, "/alerts ") || strings.HasPrefix(cmdText, "/alerts@") {
+		h.sendNotificationSettingsView(ctx, bot, m.Chat.ID, m.From.ID, nil, m.MessageThreadID)
 	} else if cmdText == "/language" || strings.HasPrefix(cmdText, "/language ") || strings.HasPrefix(cmdText, "/language@") {
 		tg := h.getBotClient(bot)
 		if tg == nil {
@@ -1113,7 +1131,7 @@ func (h *WebhookHandler) handleCallbackQuery(ctx context.Context, bot *repositor
 	// Acknowledge callback query early to dismiss Telegram's loading spinner instantly,
 	// EXCEPT for exchange confirmation actions which require answering with a specific alert modal (showAlert=true).
 	data := cq.Data
-	if !strings.HasPrefix(data, "confirm_exchange:") && !strings.HasPrefix(data, "confirm_exchange_n:") {
+	if !strings.HasPrefix(data, "confirm_exchange:") && !strings.HasPrefix(data, "confirm_exchange_n:") && !strings.HasPrefix(data, "notif:toggle:") {
 		_ = tg.AnswerCallbackQuery(ctx, cq.ID, "", false)
 	}
 
@@ -1144,6 +1162,15 @@ func (h *WebhookHandler) handleCallbackQuery(ctx context.Context, bot *repositor
 		return
 	case "nav:profile":
 		h.sendProfileView(ctx, bot, chatID, cq.From.ID, msgID, threadID)
+		return
+	case "nav:credits":
+		h.sendCreditsVaultView(ctx, bot, chatID, cq.From.ID, msgID, threadID)
+		return
+	case "nav:leaderboard":
+		h.sendMonthlyLeaderboardView(ctx, bot, chatID, cq.From.ID, "messages", "", msgID, threadID)
+		return
+	case "nav:notifications":
+		h.sendNotificationSettingsView(ctx, bot, chatID, cq.From.ID, msgID, threadID)
 		return
 	case "nav:help":
 		h.sendHelpView(ctx, bot, chatID, cq.From.ID, msgID, threadID)
@@ -1184,6 +1211,22 @@ func (h *WebhookHandler) handleCallbackQuery(ctx context.Context, bot *repositor
 			},
 		}
 		h.sendOrEditMessage(ctx, tg, chatID, msgID, msgText, markup, threadID)
+		return
+	}
+
+	// 1b. Monthly Leaderboard switcher callbacks: lb:<type>:<month>
+	if strings.HasPrefix(data, "lb:") {
+		parts := strings.Split(data, ":")
+		if len(parts) >= 3 {
+			h.sendMonthlyLeaderboardView(ctx, bot, chatID, cq.From.ID, parts[1], parts[2], msgID, threadID)
+			return
+		}
+	}
+
+	// 1c. Notification preference toggles: notif:toggle:<field>
+	if strings.HasPrefix(data, "notif:toggle:") {
+		field := strings.TrimPrefix(data, "notif:toggle:")
+		h.handleNotificationToggleCallback(ctx, bot, cq, field)
 		return
 	}
 

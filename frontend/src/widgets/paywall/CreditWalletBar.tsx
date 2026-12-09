@@ -51,17 +51,34 @@ export const CreditWalletBar = (props: CreditWalletBarProps) => {
 	const wallet = useWallet();
 	const displayBalance = useCountUp(wallet.balance);
 
-	const expiryDays = () => {
+	const expiryInfo = () => {
 		const exp = wallet.nextExpiry();
-		if (!exp) return null;
-		const diff = new Date(exp).getTime() - Date.now();
-		if (Number.isNaN(diff) || diff <= 0) return null;
-		return Math.ceil(diff / 86_400_000);
+		if (!exp || (wallet.balance() ?? 0) <= 0) return null;
+		const diffMs = new Date(exp).getTime() - Date.now();
+		if (Number.isNaN(diffMs) || diffMs <= 0) return null;
+		const hours = Math.max(1, Math.ceil(diffMs / 3_600_000));
+		const days = Math.ceil(diffMs / 86_400_000);
+		const amount =
+			hours <= 24
+				? wallet.expiring24hAmount() || wallet.nextExpiryAmount() || 1
+				: wallet.nextExpiryAmount() || wallet.expiringSoonAmount() || 1;
+		return { hours, days, amount, urgent: hours <= 24, soon: hours <= 72 };
+	};
+
+	const openStore = () => {
+		try {
+			haptic.impact('light');
+		} catch {}
+		props.onOpenStore?.();
 	};
 
 	return (
 		<div class="flex items-center justify-between gap-2 bg-[#242e38] rounded-[8px] px-3.5 py-2.5">
-			<div class="flex min-w-0 items-center gap-2.5">
+			<button
+				type="button"
+				onClick={openStore}
+				class="flex min-w-0 items-center gap-2.5 text-start cursor-pointer"
+			>
 				<div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[#ff9953]/10">
 					<span
 						class="material-symbols-outlined text-[16px] text-[#ff9953]"
@@ -86,21 +103,39 @@ export const CreditWalletBar = (props: CreditWalletBarProps) => {
 					</span>
 				</div>
 
-				<Show when={expiryDays() !== null && expiryDays()! <= 14}>
-					<span class="hidden rounded-[4px] bg-[#ff9953]/10 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-[#ff9953] tabular-nums xs:inline-block">
-						{t('paywall.wallet_expiring', { count: expiryDays()!, days: expiryDays()! })}
-					</span>
+				<Show when={expiryInfo() && expiryInfo()!.days <= 14}>
+					{(info) => (
+						<span
+							class={`rounded-[4px] px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums shrink-0 ${
+								info().urgent
+									? 'bg-[#ff5863]/15 text-[#ff5863] animate-pulse'
+									: info().soon
+										? 'bg-[#ff9953]/15 text-[#ff9953]'
+										: 'bg-[#ff9953]/10 text-[#ff9953]'
+							}`}
+						>
+							{info().urgent
+								? t('paywall.wallet_expiring_urgent', {
+										count: info().amount,
+										hours: info().hours,
+									})
+								: info().hours < 48
+									? t('paywall.wallet_expiring_hours', {
+											count: info().amount,
+											hours: info().hours,
+										})
+									: t('paywall.wallet_expiring_short', {
+											count: info().amount,
+											days: info().days,
+										})}
+						</span>
+					)}
 				</Show>
-			</div>
+			</button>
 
 			<button
 				type="button"
-				onClick={() => {
-					try {
-						haptic.impact('light');
-					} catch {}
-					props.onOpenStore?.();
-				}}
+				onClick={openStore}
 				class="flex shrink-0 items-center gap-1 rounded-[6px] bg-[#293440] hover:bg-[#384553] px-3 py-1.5 text-[12px] font-semibold text-[#4db2ff] transition-colors cursor-pointer"
 			>
 				<span class="material-symbols-outlined text-[15px]">add</span>

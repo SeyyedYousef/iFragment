@@ -27,7 +27,25 @@ const mockRefetch = vi.fn();
 vi.mock('./useWallet.js', () => ({
 	useWallet: () => ({
 		balance: () => 5,
-		nextExpiry: () => null,
+		nextExpiry: () => new Date(Date.now() + 48 * 3600_000).toISOString(),
+		nextExpiryAmount: () => 2,
+		expiringSoonAmount: () => 2,
+		expiring24hAmount: () => 0,
+		recentlyExpiredAmount: () => 1,
+		batches: () => [
+			{
+				id: 'b-1',
+				kind: 'reward',
+				source: 'group_message',
+				amount: 5,
+				remaining: 5,
+				expires_at: new Date(Date.now() + 48 * 3600_000).toISOString(),
+				created_at: new Date().toISOString(),
+				hours_left: 48,
+			},
+		],
+		rewardExpiryDays: () => 14,
+		purchasedExpiryDays: () => 30,
 		coins: () => 100000,
 		config: () => ({
 			coins_per_credit: 150000,
@@ -89,5 +107,14 @@ describe('CreditStoreSheet', () => {
 		const backdrop = screen.getByLabelText('close');
 		fireEvent.click(backdrop);
 		expect(onCloseMock).toHaveBeenCalledTimes(1);
+	});
+
+	it('renders FIFO credit batches and expiry policy on expiry tab', () => {
+		render(() => (
+			<CreditStoreSheet open={true} onClose={vi.fn()} vertical="gift" initialTab="expiry" />
+		));
+		expect(screen.getByText('paywall.expiry_batches_title')).toBeInTheDocument();
+		expect(screen.getByText('paywall.source_group_message')).toBeInTheDocument();
+		expect(screen.getByText('paywall.expiry_spent_first')).toBeInTheDocument();
 	});
 });

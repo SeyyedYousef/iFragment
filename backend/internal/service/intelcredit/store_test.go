@@ -32,4 +32,10 @@ func TestStoreService_GetConfig(t *testing.T) {
 	if len(cfg.Packs) == 0 {
 		t.Errorf("expected non-empty packs in store config")
 	}
+	if cfg.RewardExpiryDays <= 0 {
+		t.Errorf("expected positive RewardExpiryDays default, got %d", cfg.RewardExpiryDays)
+	}
+	if cfg.PurchasedExpiryDays <= 0 {
+		t.Errorf("expected positive PurchasedExpiryDays default, got %d", cfg.PurchasedExpiryDays)
+	}
 }

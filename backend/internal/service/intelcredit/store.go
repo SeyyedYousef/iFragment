@@ -28,9 +28,11 @@ func (p CreditPack) TotalCredits() int { return p.Credits + p.BonusCredits }
 // StoreConfig is the public, server-authoritative pricing contract consumed by the Mini App.
 // The frontend must never hardcode these values.
 type StoreConfig struct {
-	CreditsPerReport int          `json:"credits_per_report"`
-	CoinsPerCredit   int          `json:"coins_per_credit"`
-	Packs            []CreditPack `json:"packs"`
+	CreditsPerReport    int          `json:"credits_per_report"`
+	CoinsPerCredit      int          `json:"coins_per_credit"`
+	RewardExpiryDays    int          `json:"reward_expiry_days"`
+	PurchasedExpiryDays int          `json:"purchased_expiry_days"`
+	Packs               []CreditPack `json:"packs"`
 }
 
 // Packs builds the live pack catalog strictly from environment-backed configuration.
@@ -95,12 +97,14 @@ func purchasedCreditsExpiry() *time.Time {
 	return &exp
 }
 
-// GetConfig returns the authoritative store pricing.
+// GetConfig returns the authoritative store pricing and credit expiry policy.
 func (s *StoreService) GetConfig() StoreConfig {
 	return StoreConfig{
-		CreditsPerReport: 1,
-		CoinsPerCredit:   0,
-		Packs:            Packs(),
+		CreditsPerReport:    1,
+		CoinsPerCredit:      0,
+		RewardExpiryDays:    config.Economics.RewardCreditExpiryDays,
+		PurchasedExpiryDays: config.Economics.CreditBatchExpiryDays,
+		Packs:               Packs(),
 	}
 }
 

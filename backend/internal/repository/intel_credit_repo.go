@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
+
+	"ifragment-backend/internal/config"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -24,9 +27,52 @@ func NewIntelCreditRepo(db *Database) *IntelCreditRepo {
 	return &IntelCreditRepo{db: db}
 }
 
+type IntelCreditBatchSummary struct {
+	ID        uuid.UUID  `json:"id"`
+	Kind      string     `json:"kind"`
+	Source    string     `json:"source"`
+	Amount    int        `json:"amount"`
+	Remaining int        `json:"remaining"`
+	ExpiresAt *time.Time `json:"expires_at"`
+	CreatedAt time.Time  `json:"created_at"`
+	HoursLeft int        `json:"hours_left"`
+}
+
 type IntelCreditBalance struct {
-	Balance    int        `json:"balance"`
-	NextExpiry *time.Time `json:"next_expiry"`
+	Balance               int                       `json:"balance"`
+	NextExpiry            *time.Time                `json:"next_expiry"`
+	NextExpiryAmount      int                       `json:"next_expiry_amount"`
+	ExpiringSoonAmount    int                       `json:"expiring_soon_amount"`    // expiring within 72h
+	Expiring24hAmount     int                       `json:"expiring_24h_amount"`     // expiring within 24h
+	RecentlyExpiredAmount int                       `json:"recently_expired_amount"` // expired in last 30d
+	LastExpiredAt         *time.Time                `json:"last_expired_at,omitempty"`
+	RewardExpiryDays      int                       `json:"reward_expiry_days"`
+	PurchasedExpiryDays   int                       `json:"purchased_expiry_days"`
+	Batches               []IntelCreditBatchSummary `json:"batches"`
+}
+
+type IntelCreditLedgerItem struct {
+	ID        int64     `json:"id"`
+	Delta     int       `json:"delta"`
+	Reason    string    `json:"reason"`
+	Entity    string    `json:"entity"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type ExpiredCreditUserSummary struct {
+	UserID           int64
+	ExpiredTotal     int
+	RemainingBalance int
+	BatchCount       int
+}
+
+type ExpiringCreditWarning struct {
+	UserID         int64
+	Stage          string // "6h", "24h", "72h"
+	ExpiringAmount int
+	TotalBalance   int
+	EarliestExpiry time.Time
+	HoursLeft      int
 }
 
 type IntelCreditBatch struct {
@@ -41,26 +87,80 @@ type IntelCreditBatch struct {
 	CreatedAt   time.Time  `json:"created_at"`
 }
 
-// GetUserBalance calculates the active remaining credit balance and nearest expiration date
+// GetUserBalance calculates the active remaining credit balance, nearest expiration date,
+// upcoming expiry buckets (24h / 72h), recently expired credits, and active FIFO batch list.
 func (r *IntelCreditRepo) GetUserBalance(ctx context.Context, userID int64) (*IntelCreditBalance, error) {
+	bal := &IntelCreditBalance{
+		Balance:             0,
+		NextExpiry:          nil,
+		RewardExpiryDays:    config.Economics.RewardCreditExpiryDays,
+		PurchasedExpiryDays: config.Economics.CreditBatchExpiryDays,
+		Batches:             make([]IntelCreditBatchSummary, 0),
+	}
 	if r.db == nil || r.db.Pool == nil {
-		return &IntelCreditBalance{Balance: 0, NextExpiry: nil}, nil
+		return bal, nil
 	}
 
 	query := `
-		SELECT 
-			COALESCE(SUM(remaining), 0) AS total_balance,
-			MIN(expires_at) FILTER (WHERE expires_at > now()) AS next_expiry
+		SELECT
+			COALESCE(SUM(remaining), 0)::INT AS total_balance,
+			MIN(expires_at) FILTER (WHERE expires_at > now()) AS next_expiry,
+			COALESCE(SUM(remaining) FILTER (WHERE expires_at > now() AND expires_at <= now() + INTERVAL '72 hours'), 0)::INT AS expiring_72h,
+			COALESCE(SUM(remaining) FILTER (WHERE expires_at > now() AND expires_at <= now() + INTERVAL '24 hours'), 0)::INT AS expiring_24h
 		FROM intel_credit_batches
 		WHERE user_id = $1 AND remaining > 0 AND (expires_at IS NULL OR expires_at > now())`
 
-	var bal IntelCreditBalance
-	err := r.db.Pool.QueryRow(ctx, query, userID).Scan(&bal.Balance, &bal.NextExpiry)
+	err := r.db.Pool.QueryRow(ctx, query, userID).Scan(
+		&bal.Balance, &bal.NextExpiry, &bal.ExpiringSoonAmount, &bal.Expiring24hAmount,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch user credit balance: %w", err)
 	}
 
-	return &bal, nil
+	// Count credits expiring within 24h of the earliest expiring batch (the soonest wave)
+	if bal.NextExpiry != nil {
+		_ = r.db.Pool.QueryRow(ctx, `
+			SELECT COALESCE(SUM(remaining), 0)::INT
+			FROM intel_credit_batches
+			WHERE user_id = $1 AND remaining > 0
+			  AND expires_at >= $2 AND expires_at <= ($2 + INTERVAL '24 hours')
+		`, userID, *bal.NextExpiry).Scan(&bal.NextExpiryAmount)
+	}
+
+	// Recently expired credits in last 30 days (safe if migration 000110 columns exist)
+	_ = r.db.Pool.QueryRow(ctx, `
+		SELECT COALESCE(SUM(expired_amount), 0)::INT, MAX(expired_at)
+		FROM intel_credit_batches
+		WHERE user_id = $1 AND expired_amount > 0 AND expired_at >= now() - INTERVAL '30 days'
+	`, userID).Scan(&bal.RecentlyExpiredAmount, &bal.LastExpiredAt)
+
+	// Load active batches ordered FIFO (soonest expiring first)
+	rows, err := r.db.Pool.Query(ctx, `
+		SELECT id, kind, source, amount, remaining, expires_at, created_at
+		FROM intel_credit_batches
+		WHERE user_id = $1 AND remaining > 0 AND (expires_at IS NULL OR expires_at > now())
+		ORDER BY expires_at ASC NULLS LAST, created_at ASC
+		LIMIT 20
+	`, userID)
+	if err == nil {
+		defer rows.Close()
+		now := time.Now().UTC()
+		for rows.Next() {
+			var b IntelCreditBatchSummary
+			if scanErr := rows.Scan(&b.ID, &b.Kind, &b.Source, &b.Amount, &b.Remaining, &b.ExpiresAt, &b.CreatedAt); scanErr == nil {
+				if b.ExpiresAt != nil {
+					hrs := int(math.Ceil(b.ExpiresAt.Sub(now).Hours()))
+					if hrs < 1 {
+						hrs = 1
+					}
+					b.HoursLeft = hrs
+				}
+				bal.Batches = append(bal.Batches, b)
+			}
+		}
+	}
+
+	return bal, nil
 }
 
 // ConsumeCreditFIFO performs an atomic FIFO credit deduction with strict row locking and idempotency protection.
@@ -294,6 +394,14 @@ func (r *IntelCreditRepo) ConsumeCreditsBatch(ctx context.Context, userID int64,
 	return totalRemaining, nil
 }
 
+// defaultExpiryForBatch enforces automatic expiry whenever a caller passes nil expiresAt.
+func defaultExpiryForBatch(kind, source string) *time.Time {
+	if kind == "purchased" || kind == "admin_grant" || source == "stars_pack" || source == "coins_exchange" || source == "owner_panel" {
+		return config.PurchasedCreditExpiry()
+	}
+	return config.RewardCreditExpiry()
+}
+
 // GrantCredits adds a new batch of credits to the user's account and logs it to ledger
 func (r *IntelCreditRepo) GrantCredits(ctx context.Context, userID int64, kind string, amount int, source, referenceID string, expiresAt *time.Time) (uuid.UUID, error) {
 	if r.db == nil || r.db.Pool == nil {
@@ -302,6 +410,10 @@ func (r *IntelCreditRepo) GrantCredits(ctx context.Context, userID int64, kind s
 
 	if amount <= 0 {
 		return uuid.Nil, fmt.Errorf("credit amount must be positive")
+	}
+
+	if expiresAt == nil {
+		expiresAt = defaultExpiryForBatch(kind, source)
 	}
 
 	tx, err := r.db.Pool.Begin(ctx)
@@ -372,11 +484,12 @@ func (r *IntelCreditRepo) RefundCredit(ctx context.Context, userID int64, reason
 			return fmt.Errorf("failed to refund credit to existing batch: %w", err)
 		}
 	} else {
+		exp := config.RewardCreditExpiry()
 		err = tx.QueryRow(ctx, `
-			INSERT INTO intel_credit_batches (user_id, kind, amount, remaining, source, created_at)
-			VALUES ($1, 'intel_report', 1, 1, 'refund', now())
+			INSERT INTO intel_credit_batches (user_id, kind, amount, remaining, source, expires_at, created_at)
+			VALUES ($1, 'intel_report', 1, 1, 'refund', $2, now())
 			RETURNING id
-		`, userID).Scan(&batchID)
+		`, userID, exp).Scan(&batchID)
 		if err != nil {
 			return fmt.Errorf("failed to insert refund credit batch: %w", err)
 		}
@@ -565,4 +678,256 @@ func (r *IntelCreditRepo) GrantPackOnce(ctx context.Context, userID int64, credi
 		return false, err
 	}
 	return true, nil
+}
+
+// GetCreditHistory returns the user's recent Intel Credit ledger events (grants, spends, refunds, expirations).
+func (r *IntelCreditRepo) GetCreditHistory(ctx context.Context, userID int64, limit int) ([]IntelCreditLedgerItem, error) {
+	items := make([]IntelCreditLedgerItem, 0)
+	if r.db == nil || r.db.Pool == nil || userID <= 0 {
+		return items, nil
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+
+	rows, err := r.db.Pool.Query(ctx, `
+		SELECT id, delta, reason, COALESCE(entity, ''), created_at
+		FROM intel_credit_ledger
+		WHERE user_id = $1
+		ORDER BY created_at DESC, id DESC
+		LIMIT $2
+	`, userID, limit)
+	if err != nil {
+		return items, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var it IntelCreditLedgerItem
+		if err := rows.Scan(&it.ID, &it.Delta, &it.Reason, &it.Entity, &it.CreatedAt); err == nil {
+			items = append(items, it)
+		}
+	}
+	return items, nil
+}
+
+// SweepExpiredCreditBatches atomically zeroes all overdue active Intel Credit batches,
+// records audit entries in intel_credit_ledger, and returns per-user summaries for DM/in-app notification.
+func (r *IntelCreditRepo) SweepExpiredCreditBatches(ctx context.Context) ([]ExpiredCreditUserSummary, error) {
+	if r.db == nil || r.db.Pool == nil {
+		return nil, nil
+	}
+
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin expiry sweep tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	rows, err := tx.Query(ctx, `
+		SELECT id, user_id, remaining, source
+		FROM intel_credit_batches
+		WHERE remaining > 0
+		  AND expires_at IS NOT NULL
+		  AND expires_at <= now()
+		ORDER BY user_id ASC, expires_at ASC
+		FOR UPDATE SKIP LOCKED
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query overdue credit batches: %w", err)
+	}
+
+	type expiredRow struct {
+		id        uuid.UUID
+		userID    int64
+		remaining int
+		source    string
+	}
+	var overdue []expiredRow
+	for rows.Next() {
+		var er expiredRow
+		if err := rows.Scan(&er.id, &er.userID, &er.remaining, &er.source); err == nil && er.remaining > 0 {
+			overdue = append(overdue, er)
+		}
+	}
+	rows.Close()
+
+	if len(overdue) == 0 {
+		return nil, nil
+	}
+
+	byUser := make(map[int64]*ExpiredCreditUserSummary)
+	var userOrder []int64
+
+	for _, er := range overdue {
+		_, err := tx.Exec(ctx, `
+			UPDATE intel_credit_batches
+			SET expired_amount = expired_amount + remaining,
+			    remaining = 0,
+			    expired_at = now(),
+			    notified_expired_at = now()
+			WHERE id = $1
+		`, er.id)
+		if err != nil {
+			return nil, fmt.Errorf("failed to expire batch %s: %w", er.id, err)
+		}
+
+		_, err = tx.Exec(ctx, `
+			INSERT INTO intel_credit_ledger (user_id, delta, reason, entity, batch_id, created_at)
+			VALUES ($1, $2, 'expired:auto', $3, $4, now())
+		`, er.userID, -er.remaining, er.source, er.id)
+		if err != nil {
+			return nil, fmt.Errorf("failed to log expired credit ledger: %w", err)
+		}
+
+		s, ok := byUser[er.userID]
+		if !ok {
+			s = &ExpiredCreditUserSummary{UserID: er.userID}
+			byUser[er.userID] = s
+			userOrder = append(userOrder, er.userID)
+		}
+		s.ExpiredTotal += er.remaining
+		s.BatchCount++
+	}
+
+	// Fetch remaining active balance for each affected user
+	summaries := make([]ExpiredCreditUserSummary, 0, len(userOrder))
+	for _, uid := range userOrder {
+		s := byUser[uid]
+		var rem int
+		_ = tx.QueryRow(ctx, `
+			SELECT COALESCE(SUM(remaining), 0)::INT
+			FROM intel_credit_batches
+			WHERE user_id = $1 AND remaining > 0 AND (expires_at IS NULL OR expires_at > now())
+		`, uid).Scan(&rem)
+		s.RemainingBalance = rem
+		summaries = append(summaries, *s)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("failed to commit expiry sweep: %w", err)
+	}
+
+	return summaries, nil
+}
+
+// FindAndMarkExpiringBatches finds active batches entering the requested alert stage ("6h", "24h", "72h"),
+// atomically marks them notified to prevent duplicate alerts, and aggregates one warning per user.
+func (r *IntelCreditRepo) FindAndMarkExpiringBatches(ctx context.Context, stage string) ([]ExpiringCreditWarning, error) {
+	if r.db == nil || r.db.Pool == nil {
+		return nil, nil
+	}
+
+	var windowFilter, notifiedCol, updateCols string
+	switch stage {
+	case "6h":
+		windowFilter = "expires_at > now() AND expires_at <= now() + INTERVAL '6 hours'"
+		notifiedCol = "notified_6h_at"
+		updateCols = "notified_6h_at = now(), notified_24h_at = COALESCE(notified_24h_at, now()), notified_72h_at = COALESCE(notified_72h_at, now())"
+	case "24h":
+		windowFilter = "expires_at > now() + INTERVAL '6 hours' AND expires_at <= now() + INTERVAL '24 hours'"
+		notifiedCol = "notified_24h_at"
+		updateCols = "notified_24h_at = now(), notified_72h_at = COALESCE(notified_72h_at, now())"
+	case "72h":
+		windowFilter = "expires_at > now() + INTERVAL '24 hours' AND expires_at <= now() + INTERVAL '72 hours'"
+		notifiedCol = "notified_72h_at"
+		updateCols = "notified_72h_at = now()"
+	default:
+		return nil, fmt.Errorf("unsupported expiry warning stage: %s", stage)
+	}
+
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	query := fmt.Sprintf(`
+		SELECT id, user_id, remaining, expires_at
+		FROM intel_credit_batches
+		WHERE remaining > 0
+		  AND expires_at IS NOT NULL
+		  AND %s
+		  AND %s IS NULL
+		ORDER BY user_id ASC, expires_at ASC
+		FOR UPDATE SKIP LOCKED
+	`, windowFilter, notifiedCol)
+
+	rows, err := tx.Query(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+
+	type batchHit struct {
+		id        uuid.UUID
+		userID    int64
+		remaining int
+		expiresAt time.Time
+	}
+	var hits []batchHit
+	for rows.Next() {
+		var h batchHit
+		if err := rows.Scan(&h.id, &h.userID, &h.remaining, &h.expiresAt); err == nil {
+			hits = append(hits, h)
+		}
+	}
+	rows.Close()
+
+	if len(hits) == 0 {
+		return nil, nil
+	}
+
+	now := time.Now().UTC()
+	byUser := make(map[int64]*ExpiringCreditWarning)
+	var userOrder []int64
+
+	updateSQL := fmt.Sprintf(`UPDATE intel_credit_batches SET %s WHERE id = $1`, updateCols)
+	for _, h := range hits {
+		if _, err := tx.Exec(ctx, updateSQL, h.id); err != nil {
+			return nil, err
+		}
+		w, ok := byUser[h.userID]
+		if !ok {
+			hrs := int(math.Ceil(h.expiresAt.Sub(now).Hours()))
+			if hrs < 1 {
+				hrs = 1
+			}
+			w = &ExpiringCreditWarning{
+				UserID:         h.userID,
+				Stage:          stage,
+				EarliestExpiry: h.expiresAt,
+				HoursLeft:      hrs,
+			}
+			byUser[h.userID] = w
+			userOrder = append(userOrder, h.userID)
+		}
+		w.ExpiringAmount += h.remaining
+		if h.expiresAt.Before(w.EarliestExpiry) {
+			w.EarliestExpiry = h.expiresAt
+			hrs := int(math.Ceil(h.expiresAt.Sub(now).Hours()))
+			if hrs < 1 {
+				hrs = 1
+			}
+			w.HoursLeft = hrs
+		}
+	}
+
+	warnings := make([]ExpiringCreditWarning, 0, len(userOrder))
+	for _, uid := range userOrder {
+		w := byUser[uid]
+		var totalBal int
+		_ = tx.QueryRow(ctx, `
+			SELECT COALESCE(SUM(remaining), 0)::INT
+			FROM intel_credit_batches
+			WHERE user_id = $1 AND remaining > 0 AND (expires_at IS NULL OR expires_at > now())
+		`, uid).Scan(&totalBal)
+		w.TotalBalance = totalBal
+		warnings = append(warnings, *w)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	return warnings, nil
 }

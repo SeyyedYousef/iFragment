@@ -29,6 +29,7 @@ type Config struct {
 	InvestorsHandler        *handler.InvestorsPublicHandler
 	GroupLeaderboardHandler *handler.GroupLeaderboardHandler
 	WalletHandler           *handler.WalletHandler
+	NotificationHandler     *handler.NotificationHandler
 }
 
 // RegisterAPIRoutes mounts API v1 sub-routes onto the router
@@ -200,16 +201,23 @@ func RegisterAPIRoutes(r chi.Router, cfg Config) {
 				r.Post("/premium/checkout", cfg.ProfileHandler.CreatePremiumCheckout)
 
 				r.Post("/promo/redeem", cfg.OwnerHandler.RedeemPromo)
+
+				if cfg.NotificationHandler != nil {
+					r.Get("/notifications", cfg.NotificationHandler.GetNotifications)
+					r.Post("/notifications/read", cfg.NotificationHandler.MarkNotificationsRead)
+					r.Get("/notifications/prefs", cfg.NotificationHandler.GetNotificationPrefs)
+					r.Put("/notifications/prefs", cfg.NotificationHandler.UpdateNotificationPrefs)
+				}
 			})
 
 			r.With(middleware.OptionalAuthMiddleware).Get("/leaderboard", cfg.GroupLeaderboardHandler.GetLeaderboard)
 		})
 
-		// Standalone Leaderboard endpoint
+		// Standalone Leaderboard endpoint (monthly seasons + historical archive)
 		r.Route("/leaderboard", func(r chi.Router) {
 			r.With(middleware.OptionalAuthMiddleware).Get("/group", cfg.GroupLeaderboardHandler.GetLeaderboard)
+			r.Get("/seasons", cfg.GroupLeaderboardHandler.GetSeasons)
 		})
-
 
 		// Intel Credits System
 		r.Route("/intel", func(r chi.Router) {
@@ -217,6 +225,7 @@ func RegisterAPIRoutes(r chi.Router, cfg Config) {
 			r.Group(func(r chi.Router) {
 				r.Use(middleware.AuthMiddleware)
 				r.Get("/credits", cfg.IntelCreditHandler.GetBalance)
+				r.Get("/credits/history", cfg.IntelCreditHandler.GetHistory)
 				r.Post("/credits/consume", cfg.IntelCreditHandler.Consume)
 				r.Post("/credits/purchase", cfg.IntelCreditHandler.Purchase)
 			})

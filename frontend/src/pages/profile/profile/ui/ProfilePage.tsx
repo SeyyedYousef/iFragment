@@ -3,6 +3,7 @@ import { createQuery } from '@tanstack/solid-query';
 import { backButton, initData } from '@tma.js/sdk-solid';
 import { type Component, createSignal, ErrorBoundary, For, onMount, Show } from 'solid-js';
 import {
+	getNotifications,
 	getProfileAchievements,
 	getProfileStats,
 	getReferralInfo,
@@ -15,12 +16,21 @@ import { TonIcon } from '@/shared/ui/fragment/FragmentPrimitives.js';
 import { ErrorFallback, SkeletonProfile } from '@/shared/ui/index.js';
 import { BottomNav } from '@/widgets/bottom-nav/index.js';
 import { OwnerGateModal } from '@/widgets/owner/index.js';
-import { IdentityHero, MyAssetsGallery } from '@/widgets/profile/index.js';
+import { CreditStoreSheet } from '@/widgets/paywall/CreditStoreSheet.js';
+import { useWallet } from '@/widgets/paywall/useWallet.js';
+import {
+	IdentityHero,
+	MyAssetsGallery,
+	NotificationCenterSheet,
+} from '@/widgets/profile/index.js';
 
 export const ProfilePage: Component = () => {
 	const secretTrigger = useSecretTrigger();
 	const navigate = useNavigate();
+	const wallet = useWallet();
 	const [showLangMenu, setShowLangMenu] = createSignal(false);
+	const [showNotifSheet, setShowNotifSheet] = createSignal(false);
+	const [showCreditVault, setShowCreditVault] = createSignal(false);
 
 	const currentUserId = () => {
 		const tgId = initData.user()?.id;
@@ -75,10 +85,17 @@ export const ProfilePage: Component = () => {
 		staleTime: 30000,
 	}));
 
+	const notifCountQuery = createQuery(() => ({
+		queryKey: ['profile', 'notifications', 'badge', currentUserId()],
+		queryFn: () => getNotifications(1),
+		staleTime: 30000,
+	}));
+
 	const loading = () => statsQuery.isLoading;
 	const stats = () => statsQuery.data || null;
 	const achievements = () => achievementsQuery.data || [];
 	const referrals = () => referralQuery.data;
+	const unreadNotifs = () => notifCountQuery.data?.unread_count || 0;
 
 	onMount(() => {
 		try {
@@ -112,6 +129,24 @@ export const ProfilePage: Component = () => {
 				</button>
 
 				<div class="flex items-center gap-2">
+					<button
+						type="button"
+						onClick={() => {
+							try {
+								haptic.impact('light');
+							} catch {}
+							setShowNotifSheet(true);
+						}}
+						aria-label={t('settings.notifInboxTitle')}
+						class="relative h-8 w-8 rounded-[6px] bg-[#242e38] hover:bg-[#293440] text-white flex items-center justify-center cursor-pointer"
+					>
+						<span class="material-symbols-outlined text-[17px]">notifications</span>
+						<Show when={unreadNotifs() > 0}>
+							<span class="absolute -top-1 -end-1 min-w-[16px] h-4 px-1 rounded-full bg-[#ff5863] text-white font-mono text-[9.5px] font-bold flex items-center justify-center">
+								{unreadNotifs() > 9 ? '9+' : unreadNotifs()}
+							</span>
+						</Show>
+					</button>
 					<button
 						type="button"
 						onClick={() => setShowLangMenu(true)}
@@ -156,6 +191,45 @@ export const ProfilePage: Component = () => {
 
 						{/* 3. Account & Activity Menu (.frag-table-container — Fragment .tm-list style) */}
 						<div class="frag-table-container">
+							{/* Intel Credits & Auto-Expiry Vault Row */}
+							<button
+								type="button"
+								onClick={() => {
+									try {
+										haptic.impact('light');
+									} catch {}
+									setShowCreditVault(true);
+								}}
+								class="frag-table-row w-full px-3.5 py-3 flex items-center justify-between gap-3 text-start cursor-pointer"
+							>
+								<div class="flex items-center gap-3 min-w-0">
+									<span class="material-symbols-outlined text-[19px] text-[#5aec8c]">bolt</span>
+									<div class="flex flex-col min-w-0">
+										<span class="text-[13.5px] font-semibold text-white truncate">
+											{t('settings.notifVaultRowTitle')}
+										</span>
+										<span class="text-[11.5px] text-[#8c9aa9] truncate">
+											{t('settings.notifVaultRowSub', {
+												balance: wallet.balance() ?? stats()?.intelCredits ?? 0,
+											})}
+										</span>
+									</div>
+								</div>
+								<div class="flex items-center gap-2 shrink-0">
+									<Show when={wallet.expiringSoonAmount() > 0}>
+										<span class="px-2 py-0.5 rounded-[4px] bg-[#ff5863]/15 text-[#ff5863] text-[10.5px] font-mono font-semibold">
+											⏳ {wallet.expiringSoonAmount()}
+										</span>
+									</Show>
+									<span class="px-2 py-0.5 rounded-[4px] bg-[#5aec8c]/12 text-[#5aec8c] text-[11px] font-mono font-semibold">
+										{wallet.balance() ?? stats()?.intelCredits ?? 0}
+									</span>
+									<span class="material-symbols-outlined text-[17px] text-[#8c9aa9] rtl:rotate-180">
+										chevron_right
+									</span>
+								</div>
+							</button>
+
 							{/* Leaderboard & Streak Row */}
 							<button
 								type="button"
@@ -318,6 +392,18 @@ export const ProfilePage: Component = () => {
 			<OwnerGateModal
 				isOpen={secretTrigger.showGate()}
 				onClose={() => secretTrigger.setShowGate(false)}
+			/>
+
+			<NotificationCenterSheet
+				open={showNotifSheet()}
+				onClose={() => setShowNotifSheet(false)}
+				onReadChange={() => void notifCountQuery.refetch()}
+			/>
+
+			<CreditStoreSheet
+				open={showCreditVault()}
+				onClose={() => setShowCreditVault(false)}
+				initialTab="expiry"
 			/>
 
 			{/* Language Selection Sheet */}

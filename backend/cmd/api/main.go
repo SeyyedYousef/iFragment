@@ -441,8 +441,12 @@ func main() {
 	}
 	giftsHandler := handler.NewGiftsHandler(giftsService)
 
-	// Initialize Intel Credits System
+	// Initialize Intel Credits System & Notification Center
+	notificationRepo := repository.NewNotificationRepo(db)
+	notificationHandler := handler.NewNotificationHandler(notificationRepo)
+
 	intelCreditService := intelcredit.NewIntelCreditService(db)
+	intelCreditService.SetSettingsRepo(settingsRepo)
 	intelCreditHandler := handler.NewIntelCreditHandler(intelCreditService, cache)
 
 	// Initialize Visual Asset Card Generator and inject into handlers for DM & Bot delivery
@@ -485,9 +489,11 @@ func main() {
 		webhookHandler.SetOwnerRepo(ownerRepo)
 	}
 
-	// Initialize Group Leaderboard & Boost Tracker
+	// Initialize Group Leaderboard & Boost Tracker (Monthly Seasons + Archive)
 	groupLeaderboardRepo := repository.NewGroupLeaderboardRepo(db)
 	groupLeaderboardService := service.NewGroupLeaderboardService(groupLeaderboardRepo, intelCreditService, cache)
+	groupLeaderboardService.SetNotificationRepo(notificationRepo)
+	groupLeaderboardService.SetSettingsRepo(settingsRepo)
 	if mainTgClient != nil {
 		groupLeaderboardService.SetTelegramClient(mainTgClient)
 	}
@@ -495,7 +501,12 @@ func main() {
 
 	if webhookHandler != nil {
 		webhookHandler.SetGroupLeaderboardService(groupLeaderboardService)
+		webhookHandler.SetNotificationRepo(notificationRepo)
 	}
+
+	// Start Intel Credit Auto-Expiry Sweeper & Multi-Stage Alert Worker (72h / 24h / 6h / Expired)
+	creditExpiryWorker := intelcredit.NewCreditExpiryWorker(intelCreditService, notificationRepo, cache, mainTgClient)
+	go creditExpiryWorker.Start(ctx)
 
 	// Start Hourly Boost Sync & 24h Reward Worker
 	go func() {
@@ -546,6 +557,7 @@ func main() {
 		InvestorsHandler:        investorsHandler,
 		GroupLeaderboardHandler: groupLeaderboardHandler,
 		WalletHandler:           walletHandler,
+		NotificationHandler:     notificationHandler,
 	})
 
 	// Start server with graceful shutdown

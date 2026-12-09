@@ -1,8 +1,35 @@
 import { apiClient } from '@/shared/api/axios.js';
 
+export interface IntelCreditBatchSummary {
+	id: string;
+	kind: string;
+	source: string;
+	amount: number;
+	remaining: number;
+	expires_at: string | null;
+	created_at: string;
+	hours_left: number;
+}
+
 export interface IntelCreditsBalance {
 	balance: number;
 	next_expiry: string | null;
+	next_expiry_amount?: number;
+	expiring_soon_amount?: number;
+	expiring_24h_amount?: number;
+	recently_expired_amount?: number;
+	last_expired_at?: string | null;
+	reward_expiry_days?: number;
+	purchased_expiry_days?: number;
+	batches?: IntelCreditBatchSummary[];
+}
+
+export interface IntelCreditLedgerItem {
+	id: number;
+	delta: number;
+	reason: string;
+	entity: string;
+	created_at: string;
 }
 
 export interface ConsumeCreditResponse {
@@ -22,6 +49,8 @@ export interface CreditPack {
 export interface CreditsConfig {
 	credits_per_report: number;
 	coins_per_credit: number;
+	reward_expiry_days?: number;
+	purchased_expiry_days?: number;
 	packs: CreditPack[];
 }
 
@@ -39,7 +68,18 @@ export const creditsApi = {
 			const { data } = await apiClient.get<IntelCreditsBalance>('/intel/credits');
 			return data;
 		} catch (_err) {
-			return { balance: 0, next_expiry: null };
+			return { balance: 0, next_expiry: null, batches: [] };
+		}
+	},
+
+	getHistory: async (limit = 30): Promise<IntelCreditLedgerItem[]> => {
+		try {
+			const { data } = await apiClient.get<{ items: IntelCreditLedgerItem[] }>(
+				`/intel/credits/history?limit=${limit}`,
+			);
+			return data?.items ?? [];
+		} catch (_err) {
+			return [];
 		}
 	},
 

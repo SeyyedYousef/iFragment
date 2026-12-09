@@ -57,8 +57,18 @@ type EconomicsConfig struct {
 	CreditPack10P3Stars int
 
 	// CreditBatchExpiryDays is the validity window granted to purchased credit batches.
-	// Default: 90 days
+	// Default: 30 days
 	CreditBatchExpiryDays int
+
+	// RewardCreditExpiryDays is the validity window granted to earned/free reward credit batches
+	// (group messages, daily boosts, referrals, season prizes, signup bonuses).
+	// Default: 14 days
+	RewardCreditExpiryDays int
+
+	// Monthly Leaderboard Podium Credit Prizes (auto-awarded on month rollover)
+	LeaderboardPrize1st int
+	LeaderboardPrize2nd int
+	LeaderboardPrize3rd int
 }
 
 var Economics = loadEconomics()
@@ -76,8 +86,38 @@ func loadEconomics() EconomicsConfig {
 		CreditPack1Stars:        getEnvInt("CREDIT_PACK_1_STARS", 100),
 		CreditPack3P1Stars:      getEnvInt("CREDIT_PACK_3P1_STARS", 250),
 		CreditPack10P3Stars:     getEnvInt("CREDIT_PACK_10P3_STARS", 800),
-		CreditBatchExpiryDays:   getEnvInt("CREDIT_BATCH_EXPIRY_DAYS", 0), // 0 = never expire
+		CreditBatchExpiryDays:   getEnvInt("CREDIT_BATCH_EXPIRY_DAYS", 30),
+		RewardCreditExpiryDays:  getEnvInt("REWARD_CREDIT_EXPIRY_DAYS", 14),
+		LeaderboardPrize1st:     getEnvInt("LEADERBOARD_PRIZE_1ST", 15),
+		LeaderboardPrize2nd:     getEnvInt("LEADERBOARD_PRIZE_2ND", 10),
+		LeaderboardPrize3rd:     getEnvInt("LEADERBOARD_PRIZE_3RD", 5),
 	}
+}
+
+// RewardCreditExpiry returns the expiration timestamp for free/reward credits.
+func RewardCreditExpiry(overrideDays ...int) *time.Time {
+	days := Economics.RewardCreditExpiryDays
+	if len(overrideDays) > 0 && overrideDays[0] > 0 {
+		days = overrideDays[0]
+	}
+	if days <= 0 {
+		return nil
+	}
+	exp := time.Now().UTC().Add(time.Duration(days) * 24 * time.Hour)
+	return &exp
+}
+
+// PurchasedCreditExpiry returns the expiration timestamp for purchased/admin credits.
+func PurchasedCreditExpiry(overrideDays ...int) *time.Time {
+	days := Economics.CreditBatchExpiryDays
+	if len(overrideDays) > 0 && overrideDays[0] > 0 {
+		days = overrideDays[0]
+	}
+	if days <= 0 {
+		return nil
+	}
+	exp := time.Now().UTC().Add(time.Duration(days) * 24 * time.Hour)
+	return &exp
 }
 
 // CalculateRequiredCoinsForDiscount calculates how many Airdrop Coins must be deducted

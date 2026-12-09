@@ -166,9 +166,15 @@ type SystemSettings struct {
 	FatigueThreshold3    int           `json:"fatigue_threshold_3,omitempty"`
 	TapBotCapSeconds     int           `json:"tap_bot_cap_seconds,omitempty"`
 	ReferralRevSharePct  float64       `json:"referral_rev_share_pct,omitempty"`
-	CoinDecayPct         float64       `json:"coin_decay_pct,omitempty"`
-	CoinExpiryDays       int           `json:"coin_expiry_days,omitempty"`
-	TurboDurationSeconds int           `json:"turbo_duration_seconds,omitempty"`
+	CoinDecayPct              float64       `json:"coin_decay_pct,omitempty"`
+	CoinExpiryDays            int           `json:"coin_expiry_days,omitempty"`
+	RewardCreditExpiryDays    int           `json:"reward_credit_expiry_days,omitempty"`
+	PurchasedCreditExpiryDays int           `json:"purchased_credit_expiry_days,omitempty"`
+	MonthlyPrizesEnabled      *bool         `json:"monthly_prizes_enabled,omitempty"`
+	LeaderboardPrize1st       int           `json:"leaderboard_prize_1st,omitempty"`
+	LeaderboardPrize2nd       int           `json:"leaderboard_prize_2nd,omitempty"`
+	LeaderboardPrize3rd       int           `json:"leaderboard_prize_3rd,omitempty"`
+	TurboDurationSeconds      int           `json:"turbo_duration_seconds,omitempty"`
 	InflationCap         float64       `json:"inflation_cap,omitempty"`
 	DashboardAds          []DashboardAd `json:"dashboard_ads,omitempty"`
 	InvestorsPageImageURL string        `json:"investors_page_image_url,omitempty"`

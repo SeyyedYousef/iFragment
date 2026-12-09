@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"ifragment-backend/internal/client/telegram"
+	"ifragment-backend/internal/config"
 	"ifragment-backend/internal/crypto"
 	"ifragment-backend/internal/model"
 	"ifragment-backend/internal/repository"
@@ -682,17 +683,18 @@ func (s *ProfileService) SetReferralCode(ctx context.Context, userID int64, refe
 			VALUES ($1, $2, $2, 'referral_invite', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + INTERVAL '30 days', FALSE)
 		`, referrerID, ReferrerReward)
 
-		// Task 1: When referrer reaches every 3rd referral (totalReferrals % 3 == 0), grant 1 Intel Credit
+		// Task 1: When referrer reaches every 3rd referral (totalReferrals % 3 == 0), grant 1 Intel Credit (with expiry)
 		if totalReferrals > 0 && totalReferrals%3 == 0 {
 			milestone := totalReferrals
 			refID := fmt.Sprintf("ref:%d:%d", referrerID, milestone)
+			refExpiry := config.RewardCreditExpiry()
 			var batchID string
 			grantErr := tx.QueryRow(ctx, `
 				INSERT INTO intel_credit_batches (user_id, kind, amount, remaining, source, reference_id, expires_at, created_at)
-				VALUES ($1, 'intel_report', 1, 1, 'referral', $2, NULL, now())
+				VALUES ($1, 'intel_report', 1, 1, 'referral', $2, $3, now())
 				ON CONFLICT (source, reference_id) DO NOTHING
 				RETURNING id::text
-			`, referrerID, refID).Scan(&batchID)
+			`, referrerID, refID, refExpiry).Scan(&batchID)
 			if grantErr == nil && batchID != "" {
 				_, _ = tx.Exec(ctx, `
 					INSERT INTO intel_credit_ledger (user_id, delta, reason, entity, batch_id, created_at)

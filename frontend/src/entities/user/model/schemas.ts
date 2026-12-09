@@ -160,6 +160,7 @@ export const GroupLeaderboardEntrySchema = v.object({
 	first_name: v.optional(v.nullable(v.string()), ''),
 	photo_url: v.optional(v.nullable(v.string()), ''),
 	score: v.number(),
+	credits_earned: v.optional(v.number(), 0),
 });
 
 export const UserLeaderboardStatsSchema = v.object({
@@ -168,10 +169,32 @@ export const UserLeaderboardStatsSchema = v.object({
 	score: v.optional(v.number(), 0),
 	credits: v.optional(v.number(), 0),
 	user_id: v.optional(v.number(), 0),
+	next_rank_gap: v.optional(v.number(), 0),
+	podium_medals: v.optional(v.number(), 0),
+	credits_earned: v.optional(v.number(), 0),
+});
+
+export const LeaderboardSeasonSummarySchema = v.object({
+	month_key: v.string(),
+	status: v.optional(v.string(), 'active'),
+	starts_at: v.optional(v.string()),
+	ends_at: v.optional(v.string()),
+	total_messages: v.optional(v.number(), 0),
+	total_participants: v.optional(v.number(), 0),
+	finalized_at: v.optional(v.nullable(v.string())),
+	top_message_user: v.optional(v.nullable(GroupLeaderboardEntrySchema)),
+	top_boost_user: v.optional(v.nullable(GroupLeaderboardEntrySchema)),
 });
 
 export const GroupLeaderboardResponseSchema = v.object({
 	type: v.string(),
+	month: v.optional(v.string()),
+	is_current_month: v.optional(v.boolean(), true),
+	season_status: v.optional(v.string(), 'active'),
+	resets_at: v.optional(v.nullable(v.string())),
+	total_participants: v.optional(v.number(), 0),
+	total_score: v.optional(v.number(), 0),
+	available_months: v.optional(v.nullable(v.array(LeaderboardSeasonSummarySchema)), []),
 	top3: v.optional(v.nullable(v.array(GroupLeaderboardEntrySchema)), []),
 	featured: v.optional(v.nullable(v.array(GroupLeaderboardEntrySchema)), []),
 	items: v.optional(v.nullable(v.array(GroupLeaderboardEntrySchema)), []),

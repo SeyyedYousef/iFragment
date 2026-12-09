@@ -163,6 +163,7 @@ export interface GroupLeaderboardEntry {
 	first_name?: string | null;
 	photo_url?: string | null;
 	score: number;
+	credits_earned?: number;
 }
 
 export interface UserLeaderboardStats {
@@ -171,14 +172,66 @@ export interface UserLeaderboardStats {
 	score?: number;
 	credits?: number;
 	user_id?: number;
+	next_rank_gap?: number;
+	podium_medals?: number;
+	credits_earned?: number;
+}
+
+export interface LeaderboardSeasonSummary {
+	month_key: string;
+	status: string;
+	starts_at?: string;
+	ends_at?: string;
+	total_messages?: number;
+	total_participants?: number;
+	finalized_at?: string | null;
+	top_message_user?: GroupLeaderboardEntry | null;
+	top_boost_user?: GroupLeaderboardEntry | null;
 }
 
 export interface GroupLeaderboardResponse {
 	type: string;
+	month?: string;
+	is_current_month?: boolean;
+	season_status?: string;
+	resets_at?: string | null;
+	total_participants?: number;
+	total_score?: number;
+	available_months?: LeaderboardSeasonSummary[];
 	top3?: GroupLeaderboardEntry[];
 	featured?: GroupLeaderboardEntry[];
 	items?: GroupLeaderboardEntry[];
 	my_stats?: UserLeaderboardStats;
+}
+
+export interface UserNotificationPrefs {
+	user_id: number;
+	credit_earned_enabled: boolean;
+	credit_expiry_enabled: boolean;
+	leaderboard_enabled: boolean;
+	rank_overtake_enabled: boolean;
+	monthly_recap_enabled: boolean;
+	milestone_enabled: boolean;
+	quiet_hours_start?: number | null;
+	quiet_hours_end?: number | null;
+	updated_at?: string;
+}
+
+export interface UserNotificationItem {
+	id: number;
+	user_id: number;
+	category: string;
+	title: string;
+	body: string;
+	action_url?: string;
+	is_read: boolean;
+	dm_sent: boolean;
+	created_at: string;
+}
+
+export interface UserNotificationFeed {
+	items: UserNotificationItem[];
+	unread_count: number;
 }
 
 export interface AchievementDef {

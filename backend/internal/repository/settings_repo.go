@@ -69,21 +69,28 @@ func (r *SettingsRepo) GetSystemSettings(ctx context.Context) (*model.SystemSett
 }
 
 func defaultSystemSettings() *model.SystemSettings {
+	prizesEnabled := true
 	return &model.SystemSettings{
-		MaintenanceMode:      false,
-		TapMultiplier:        1.0,
-		ReferralBonus:        1000,
-		DailyRewardBase:      500,
-		FatigueThreshold1:    200,
-		FatigueThreshold2:    500,
-		FatigueThreshold3:    1000,
-		TapBotCapSeconds:     43200, // 12h
-		ReferralRevSharePct:  10.0,
-		CoinDecayPct:         0.5,
-		CoinExpiryDays:       90,
-		TurboDurationSeconds: 20,
-		InflationCap:         100000000.0,
-		Version:              1,
+		MaintenanceMode:           false,
+		TapMultiplier:             1.0,
+		ReferralBonus:             1000,
+		DailyRewardBase:           500,
+		FatigueThreshold1:         200,
+		FatigueThreshold2:         500,
+		FatigueThreshold3:         1000,
+		TapBotCapSeconds:          43200, // 12h
+		ReferralRevSharePct:       10.0,
+		CoinDecayPct:              0.5,
+		CoinExpiryDays:            90,
+		RewardCreditExpiryDays:    14,
+		PurchasedCreditExpiryDays: 30,
+		MonthlyPrizesEnabled:      &prizesEnabled,
+		LeaderboardPrize1st:       15,
+		LeaderboardPrize2nd:       10,
+		LeaderboardPrize3rd:       5,
+		TurboDurationSeconds:      20,
+		InflationCap:              100000000.0,
+		Version:                   1,
 	}
 }
 

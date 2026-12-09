@@ -123,11 +123,49 @@ export const getLeaderboard = (
 export const getGroupLeaderboard = (
 	type: 'messages' | 'boosts' = 'messages',
 	userId?: number,
+	month?: string,
 ): Promise<GroupLeaderboardResponse> => {
-	const url = userId
-		? `/leaderboard/group?type=${type}&user_id=${userId}`
-		: `/leaderboard/group?type=${type}`;
-	return validatedFetch(url, GroupLeaderboardResponseSchema) as Promise<GroupLeaderboardResponse>;
+	const params = new URLSearchParams();
+	params.set('type', type);
+	if (userId) params.set('user_id', String(userId));
+	if (month) params.set('month', month);
+	return validatedFetch(
+		`/leaderboard/group?${params.toString()}`,
+		GroupLeaderboardResponseSchema,
+	) as Promise<GroupLeaderboardResponse>;
+};
+
+export const getNotifications = async (limit = 30) => {
+	return apiFetch<{ items: import('../model/types.js').UserNotificationItem[]; unread_count: number }>(
+		`/profile/notifications?limit=${limit}`,
+	);
+};
+
+export const markNotificationsRead = async (id = 0) => {
+	return apiFetch<{ success: boolean }>('/profile/notifications/read', {
+		method: 'POST',
+		body: JSON.stringify({ id }),
+		headers: { 'Content-Type': 'application/json' },
+	});
+};
+
+export const getNotificationPrefs = async () => {
+	return apiFetch<import('../model/types.js').UserNotificationPrefs>(
+		'/profile/notifications/prefs',
+	);
+};
+
+export const updateNotificationPrefs = async (
+	patch: Partial<import('../model/types.js').UserNotificationPrefs>,
+) => {
+	return apiFetch<import('../model/types.js').UserNotificationPrefs>(
+		'/profile/notifications/prefs',
+		{
+			method: 'PUT',
+			body: JSON.stringify(patch),
+			headers: { 'Content-Type': 'application/json' },
+		},
+	);
 };
 
 export const getAchievementDefs = (): Promise<AchievementDef[]> =>

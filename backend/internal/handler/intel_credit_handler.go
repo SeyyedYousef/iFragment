@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -145,12 +146,43 @@ func (h *IntelCreditHandler) Consume(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// GetStoreConfig returns the server-authoritative credit store pricing.
-// The Mini App must render prices exclusively from this response.
+// GetStoreConfig returns the server-authoritative credit store pricing and expiry windows.
+// The Mini App must render prices and expiry policy exclusively from this response.
 func (h *IntelCreditHandler) GetStoreConfig(w http.ResponseWriter, r *http.Request) {
 	store := intelcredit.NewStoreService(nil)
-	w.Header().Set("Cache-Control", "public, max-age=300, stale-while-revalidate=600")
-	RespondJSON(w, http.StatusOK, store.GetConfig())
+	cfg := store.GetConfig()
+	if h.service != nil {
+		rewardDays, purchasedDays := h.service.GetExpiryPolicyDays(r.Context())
+		cfg.RewardExpiryDays = rewardDays
+		cfg.PurchasedExpiryDays = purchasedDays
+	}
+	w.Header().Set("Cache-Control", "public, max-age=60, stale-while-revalidate=300")
+	RespondJSON(w, http.StatusOK, cfg)
+}
+
+// GetHistory returns the user's Intel Credit ledger (grants, spends, refunds, auto-expiries).
+func (h *IntelCreditHandler) GetHistory(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	userID, err := middleware.GetUserID(ctx)
+	if err != nil {
+		RespondError(w, r, http.StatusUnauthorized, "unauthorized", err)
+		return
+	}
+	limit := 30
+	if ls := r.URL.Query().Get("limit"); ls != "" {
+		if parsed, parseErr := strconv.Atoi(ls); parseErr == nil && parsed > 0 && parsed <= 100 {
+			limit = parsed
+		}
+	}
+	items, err := h.service.GetCreditHistory(ctx, userID, limit)
+	if err != nil {
+		RespondError(w, r, http.StatusInternalServerError, "failed to get credit history", err)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-cache, no-store, must-revalidate")
+	RespondJSON(w, http.StatusOK, map[string]interface{}{
+		"items": items,
+	})
 }
 
 type PurchaseCreditsRequest struct {
